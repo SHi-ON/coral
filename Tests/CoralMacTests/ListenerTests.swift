@@ -960,4 +960,95 @@ import Testing
         #expect(gate.maxInside.value == 1)
         await h.stop(listener, run)
     }
+
+    // MARK: - L01/L02 at the sizes of docs/test-cases-live.md D
+
+    @Test("L01 with 35 alerts: 10 live pressed first after unlock, 25 ended closed after the proof")
+    func unlockBurst35() async {
+        let h = Harness()
+        h.session.state.update { $0 = .locked }
+        var live: [AlertSnapshot] = []
+        var ended: [AlertSnapshot] = []
+        for number in 1...10 {
+            let pid = Int32(4000 + number)
+            let snap = h.snapshot(number: UInt64(number), pid: pid)
+            h.addWindow(snap)
+            h.verifyOK(pid: pid)
+            live.append(snap)
+        }
+        for number in 11...35 {
+            let pid = Int32(4000 + number)
+            let snap = h.snapshot(number: UInt64(number), pid: pid)
+            h.addWindow(snap)
+            // No verification outcome: a dead program cannot be verified.
+            h.verifier.state.update { $0.exited.insert(pid) }
+            ended.append(snap)
+        }
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.step(seconds: 2)
+        #expect(h.windowsFake.faults.count(of: .list) == 0, "locked: nothing is read")
+        h.session.state.update { $0 = .usable }
+        for _ in 0..<60 where h.presses.count < 10 {
+            let before = h.presses.count
+            await h.step(seconds: 1)
+            await h.spin { h.presses.count > before }
+        }
+        await h.spin { h.presses.count == 10 }
+        let allowNumbers = h.presses.compactMap { change -> UInt64? in
+            if case .press(.allow, let token) = change { return token.number }
+            return nil
+        }
+        #expect(
+            Set(allowNumbers) == Set(1...10) && allowNumbers.count == 10,
+            "the 10 live alerts are pressed first, got \(allowNumbers) of \(h.presses.count) presses")
+        await h.step(seconds: 76)
+        for _ in 0..<40 where h.presses.count < 35 {
+            let before = h.presses.count
+            await h.step(seconds: 2)
+            await h.spin { h.presses.count > before }
+        }
+        await h.spin { h.presses.count == 35 }
+        #expect(
+            Set(
+                h.presses.suffix(25).compactMap { change -> WindowToken? in
+                    if case .press(.block, let token) = change { return token }
+                    return nil
+                }) == Set(ended.map(\.id.window)),
+            "the 25 ended alerts are closed with Block after the proof")
+        await h.stop(listener, run)
+    }
+
+    @Test("L02 with 20 hanging judge calls: the policy alert presses meanwhile, then all get a turn")
+    func twentyHangingJudges() async {
+        let h = Harness()
+        let fixed = h.snapshot(number: 1, pid: 5101)
+        h.addWindow(fixed)
+        h.verifyOK(pid: 5101)
+        for number in 2...21 {
+            let pid = Int32(5100 + number)
+            h.addWindow(h.snapshot(number: UInt64(number), pid: pid, host: "www\(number).site.example"))
+            h.verifyOK(pid: pid, program: ListenerTests.developerProgram)
+        }
+        h.judge.faults.set(.hang, on: .judge)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.judge.faults.waitUntilHung(.judge, count: 20)
+        for _ in 0..<10 where h.presses.count < 1 {
+            await h.step(seconds: 1)
+        }
+        await h.spin { h.presses.count == 1 }
+        #expect(
+            h.presses == [.press(.allow, fixed.id.window)],
+            "the policy alert is pressed while every judge call hangs, without waiting for them")
+        h.judge.faults.release(.judge)
+        for _ in 0..<60 where h.presses.count < 21 {
+            await h.step(seconds: 1)
+        }
+        await h.spin { h.presses.count == 21 }
+        #expect(h.presses.count == 21, "every judged alert gets its answer and is pressed")
+        await h.stop(listener, run)
+    }
 }
