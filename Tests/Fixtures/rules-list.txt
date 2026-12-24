@@ -1,0 +1,18 @@
+[/opt/unknown/tool]
+  33333333-0000-4000-8000-000000000001 | allow | tool | host=2001:db8::1 port=8443 | match=exact | enabled | signer=unsigned
+    scope=endpoint expires=2026-05-10 06:13 pid_tie=4242 endpoint_host=files.site.example
+  33333333-0000-4000-8000-000000000002 | block | tool | host=* port=* | match=exact | enabled | signer=unsigned
+    scope=process expires=never pid_tie=none other="has unnamed stored fields"
+[/usr/libexec/sampled]
+  22222222-0000-4000-8000-000000000002 | block | sampled | host=^a[0-9]+\.site\.example$ port=53 | match=regex | enabled | signer=unsigned
+    scope=also covers child processes expires=never pid_tie=none
+[com.apple.sampled]
+  22222222-0000-4000-8000-000000000001 | block | sampled | host=203.0.113.0/24 port=* | match=cidr | enabled | signer=Apple
+    path=/usr/libexec/sampled
+[com.example.acme:Developer ID Application: Acme Ltd (ACME123456)]
+  11111111-0000-4000-8000-000000000001 | allow | Acme | host=api.site.example port=443 | match=exact | enabled | signer=Developer ID Application: Acme Ltd (ACME123456)
+    path=/Applications/Acme.app/Contents/MacOS/Acme
+    scope=endpoint expires=never pid_tie=none
+  11111111-0000-4000-8000-000000000002 | block | Acme | host=*.site.example port=* | match=glob | disabled | signer=Developer ID Application: Acme Ltd (ACME123456)
+    path=/Applications/Acme.app/Contents/MacOS/Acme
+    scope=endpoint expires=never pid_tie=none

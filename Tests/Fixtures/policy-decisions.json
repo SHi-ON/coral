@@ -1,0 +1,1612 @@
+[
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "telemetry",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "metrics.example",
+    "id": "block-general-name",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "telemetry",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "A.Metrics.Example.",
+    "id": "block-general-subdomain-case-dot",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "meets the allow rules",
+      "source": "judge",
+      "verdict": "allow"
+    },
+    "host": "notmetrics.example",
+    "id": "block-general-lookalike-not-matched",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "telemetry",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "203.0.113.9",
+    "id": "block-general-cidr",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "telemetry",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "::ffff:203.0.113.9",
+    "id": "block-general-cidr-mapped",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "telemetry",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "2001:db8:bad:::",
+    "id": "block-general-v6-trailing-colon",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "Acme is a drawing program.",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "telemetry",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "metrics.example",
+    "id": "block-general-beats-program-allow",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.example.Acme:Developer ID Application: Acme Ltd (ACME123456)",
+      "name": "Acme",
+      "path": "/Applications/Acme.app/Contents/MacOS/Acme",
+      "signer": {
+        "authority": "Developer ID Application: Acme Ltd (ACME123456)",
+        "kind": "developer"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "Acme is a drawing program.",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "Acme may not reach its maker",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "api.acme.example",
+    "id": "block-program-host",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.example.Acme:Developer ID Application: Acme Ltd (ACME123456)",
+      "name": "Acme",
+      "path": "/Applications/Acme.app/Contents/MacOS/Acme",
+      "signer": {
+        "authority": "Developer ID Application: Acme Ltd (ACME123456)",
+        "kind": "developer"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "Acme may not reach its maker",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "acme.example",
+    "id": "block-program-host-other-signer-same-path",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.example.Acme:Developer ID Application: Other Ltd (OTHR999999)",
+      "name": "Acme",
+      "path": "/Applications/Acme.app/Contents/MacOS/Acme",
+      "signer": {
+        "authority": "Developer ID Application: Other Ltd (OTHR999999)",
+        "kind": "developer"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "Mute stays offline",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "code.example",
+    "id": "block-program-any-host",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/Applications/Mute.app/Contents/MacOS/Mute",
+      "name": "Mute",
+      "path": "/Applications/Mute.app/Contents/MacOS/Mute",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "Mute stays offline",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "code.example",
+    "id": "block-program-path-case-insensitive",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/applications/mute.app/Contents/MacOS/Mute",
+      "name": "Mute",
+      "path": "/applications/mute.app/Contents/MacOS/Mute",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "code host for every program",
+      "source": "policy",
+      "verdict": "allow"
+    },
+    "host": "code.example",
+    "id": "allow-hosts-only",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "8443",
+    "program": {
+      "key": "/opt/unknown/tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "code host for every program",
+      "source": "policy",
+      "verdict": "allow"
+    },
+    "host": "cdn.example",
+    "id": "allow-hosts-only-star-dot-covers-apex",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/opt/unknown/tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "Acme may reach what it needs",
+      "source": "policy",
+      "verdict": "allow"
+    },
+    "host": "anything.example",
+    "id": "allow-signer-team-anywhere",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.example.Acme:Developer ID Application: Acme Ltd (ACME123456)",
+      "name": "Acme",
+      "path": "/tmp/copy/Acme",
+      "signer": {
+        "authority": "Developer ID Application: Acme Ltd (ACME123456)",
+        "kind": "developer"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "Acme is a drawing program.",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "the host is a bare IP address; who controls it is not clear",
+      "source": "judge",
+      "verdict": "leave"
+    },
+    "host": "198.51.100.7",
+    "id": "allow-signer-bare-ip-refused-forbidden-hosts",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.example.Acme:Developer ID Application: Acme Ltd (ACME123456)",
+      "name": "Acme",
+      "path": "/Applications/Acme.app/Contents/MacOS/Acme",
+      "signer": {
+        "authority": "Developer ID Application: Acme Ltd (ACME123456)",
+        "kind": "developer"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "my own projects",
+      "source": "policy",
+      "verdict": "allow"
+    },
+    "host": "anything.example",
+    "id": "allow-folder-unsigned",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "9999",
+    "program": {
+      "key": "/Users/ada/Projects/app-web/bin/server",
+      "name": "server",
+      "path": "/Users/ada/Projects/app-web/bin/server",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "my own projects",
+      "source": "policy",
+      "verdict": "allow"
+    },
+    "host": "anything.example",
+    "id": "allow-folder-adhoc",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/Users/ada/Projects/app-web/bin/server",
+      "name": "server",
+      "path": "/Users/ada/Projects/app-web/bin/server",
+      "signer": {
+        "kind": "adhoc"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "meets the allow rules",
+      "source": "judge",
+      "verdict": "allow"
+    },
+    "host": "anything.example",
+    "id": "allow-folder-signed-not-matched",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.example.server:Developer ID Application: Other Ltd (OTHR999999)",
+      "name": "server",
+      "path": "/Users/ada/Projects/app-web/bin/server",
+      "signer": {
+        "authority": "Developer ID Application: Other Ltd (OTHR999999)",
+        "kind": "developer"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "the program is not signed by Apple or a known developer; who it is is not clear",
+      "source": "judge",
+      "verdict": "leave"
+    },
+    "host": "anything.example",
+    "id": "allow-folder-wrong-case",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/Users/ada/Projects/App-web/bin/server",
+      "name": "server",
+      "path": "/Users/ada/Projects/App-web/bin/server",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "the program is not signed by Apple or a known developer; who it is is not clear",
+      "source": "judge",
+      "verdict": "leave"
+    },
+    "host": "anything.example",
+    "id": "allow-folder-dotdot",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/Users/ada/Projects/app-web/../x/server",
+      "name": "server",
+      "path": "/Users/ada/Projects/app-web/../x/server",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": 23,
+      "judge_calls": 0,
+      "reason": "my own projects; bare address under a host-unrestricted allow, pressed for 23 hours only",
+      "source": "policy",
+      "verdict": "allow"
+    },
+    "host": "198.51.100.7",
+    "id": "allow-folder-bare-ip-23h",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/Users/ada/Projects/app-web/bin/server",
+      "name": "server",
+      "path": "/Users/ada/Projects/app-web/bin/server",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": 23,
+      "judge_calls": 0,
+      "reason": "local tools, ephemeral ports; this allow expires after 23 hours",
+      "source": "policy",
+      "verdict": "allow"
+    },
+    "host": "fd00::1",
+    "id": "allow-ephemeral-23h",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "52000",
+    "program": {
+      "key": "com.apple.devtool",
+      "name": "devtool",
+      "path": "/usr/bin/devtool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "local tools",
+      "source": "policy",
+      "verdict": "allow"
+    },
+    "host": "fd00::1",
+    "id": "allow-low-port-permanent",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.devtool",
+      "name": "devtool",
+      "path": "/usr/bin/devtool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "port 52000 is not judged",
+      "source": "fallback",
+      "verdict": "leave"
+    },
+    "host": "fd00::1",
+    "id": "require-signer-wrong-signer",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "52000",
+    "program": {
+      "key": "com.example.devtool:Developer ID Application: Other Ltd (OTHR999999)",
+      "name": "devtool",
+      "path": "/usr/bin/devtool",
+      "signer": {
+        "authority": "Developer ID Application: Other Ltd (OTHR999999)",
+        "kind": "developer"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "port 52000 is not judged",
+      "source": "fallback",
+      "verdict": "leave"
+    },
+    "host": "fd00::1",
+    "id": "require-signer-wrong-path",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "52000",
+    "program": {
+      "key": "com.apple.devtool",
+      "name": "devtool",
+      "path": "/tmp/devtool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "you blocked this connection",
+      "source": "owner",
+      "verdict": "block"
+    },
+    "host": "code.example",
+    "id": "owner-block-beats-fixed-allow",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [
+      {
+        "action": "block",
+        "host": "code.example",
+        "key": "com.apple.tool",
+        "port": "443",
+        "program": "tool"
+      }
+    ],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "code host for every program",
+      "source": "policy",
+      "verdict": "allow"
+    },
+    "host": "a.code.example",
+    "id": "fixed-allow-beats-related-owner-block",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [
+      {
+        "action": "block",
+        "host": "code.example",
+        "key": "com.apple.tool",
+        "port": "443",
+        "program": "tool"
+      }
+    ],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "telemetry",
+      "source": "policy",
+      "verdict": "block"
+    },
+    "host": "metrics.example",
+    "id": "fixed-block-beats-owner-allow",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [
+      {
+        "action": "allow",
+        "host": "metrics.example",
+        "key": "com.apple.tool",
+        "port": "443",
+        "program": "tool"
+      }
+    ],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": true,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "you blocked this host before",
+      "source": "owner",
+      "verdict": "block"
+    },
+    "host": "www.site.example",
+    "id": "owner-block-same-program",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [
+      {
+        "action": "block",
+        "host": "site.example",
+        "key": "com.apple.tool",
+        "port": "443",
+        "program": "tool"
+      }
+    ],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "dropped": "blocks for other programs play no part"
+    },
+    "host": "www.site.example",
+    "id": "owner-block-other-program-asks",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [
+      {
+        "action": "block",
+        "host": "site.example",
+        "key": "/opt/elsewhere/x",
+        "port": "443",
+        "program": "x"
+      }
+    ],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "meets the allow rules",
+      "source": "judge",
+      "verdict": "allow"
+    },
+    "host": "www.site.example",
+    "id": "judge-allow",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "looks like telemetry or tracking (0.90)",
+      "source": "judge",
+      "verdict": "block"
+    },
+    "host": "www.site.example",
+    "id": "judge-block-telemetry",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.9
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "the owner's policy forbids this (0.80)",
+      "source": "judge",
+      "verdict": "block"
+    },
+    "host": "www.site.example",
+    "id": "judge-block-forbidden",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.8,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "not clearly needed by this program (0.30)",
+      "source": "judge",
+      "verdict": "leave"
+    },
+    "host": "www.site.example",
+    "id": "judge-unsure",
+    "judge_scores": {
+      "expected": 0.3,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "the judge failed: gateway down",
+      "source": "fallback",
+      "verdict": "leave"
+    },
+    "host": "www.site.example",
+    "id": "judge-failure",
+    "judge_scores": null,
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "port 8443 is not judged",
+      "source": "fallback",
+      "verdict": "leave"
+    },
+    "host": "www.site.example",
+    "id": "judge-unjudged-port",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "8443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "the program is not signed by Apple or a known developer; who it is is not clear",
+      "source": "judge",
+      "verdict": "leave"
+    },
+    "host": "www.site.example",
+    "id": "judge-unsigned-asks",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/opt/unknown/tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "looks like telemetry or tracking (0.90)",
+      "source": "judge",
+      "verdict": "block"
+    },
+    "host": "www.site.example",
+    "id": "judge-unsigned-telemetry-blocks",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.9
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/opt/unknown/tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "anyone can rent a name like this host; who controls it is not clear",
+      "source": "judge",
+      "verdict": "leave"
+    },
+    "host": "bucket.s3.amazonaws.com",
+    "id": "judge-shared-host-builtin",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "anyone can rent a name like this host; who controls it is not clear",
+      "source": "judge",
+      "verdict": "leave"
+    },
+    "host": "x.tenant.example",
+    "id": "judge-shared-host-extra",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "looks like telemetry or tracking (0.90)",
+      "source": "judge",
+      "verdict": "block"
+    },
+    "host": "198.51.100.7",
+    "id": "judge-bare-ip-high-telemetry",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.9
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "this is the judge's own program; no fixed policy covers it, so it is left for you without asking the judge (asking would need this connection)",
+      "source": "fallback",
+      "verdict": "leave"
+    },
+    "host": "www.site.example",
+    "id": "judge-own-program",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "leave",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.omp",
+      "name": "omp",
+      "path": "/opt/tools/bin/omp",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "load_refused": true
+    },
+    "host": "www.site.example",
+    "id": "undecided-block-unsure",
+    "judge_scores": {
+      "expected": 0.3,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "block",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "load_refused": true
+    },
+    "host": "198.51.100.7",
+    "id": "undecided-block-bare-ip",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "block",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "load_refused": true
+    },
+    "host": "www.site.example",
+    "id": "undecided-block-failure-leaves",
+    "judge_scores": null,
+    "on_undecided": "block",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "load_refused": true
+    },
+    "host": "www.site.example",
+    "id": "undecided-allow-unsure",
+    "judge_scores": {
+      "expected": 0.3,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "allow",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "load_refused": true
+    },
+    "host": "www.site.example",
+    "id": "undecided-allow-mid-telemetry-leaves",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.5
+    },
+    "on_undecided": "allow",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "load_refused": true
+    },
+    "host": "www.site.example",
+    "id": "undecided-allow-unsigned-leaves",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "allow",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/opt/unknown/tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "judge unsure (the program is not signed by Apple or a known developer; who it is is not clear); on_undecided = \"allow_all\" presses Allow for 23 hours",
+      "source": "judge",
+      "verdict": "allow"
+    },
+    "host": "www.site.example",
+    "id": "undecided-allow-all-unsigned",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "allow_all",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/opt/unknown/tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "looks like telemetry or tracking (0.90)",
+      "source": "judge",
+      "verdict": "block"
+    },
+    "host": "www.site.example",
+    "id": "undecided-allow-all-judge-block",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.9
+    },
+    "on_undecided": "allow_all",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "/opt/unknown/tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "unsigned"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": 1,
+      "judge_calls": 1,
+      "reason": "the judge failed: gateway down; on_undecided = \"allow_all\" presses Allow for 1 hour",
+      "source": "fallback",
+      "verdict": "allow"
+    },
+    "host": "www.site.example",
+    "id": "undecided-allow-all-failure-1h",
+    "judge_scores": null,
+    "on_undecided": "allow_all",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "port 8443 is not judged and the address is a bare IP with no name to judge; on_undecided = \"allow_all\" presses Allow for 23 hours",
+      "source": "fallback",
+      "verdict": "allow"
+    },
+    "host": "198.51.100.7",
+    "id": "undecided-allow-all-unjudged-port-bare-ip",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "allow_all",
+    "owner_choices": [],
+    "port": "8443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 1,
+      "reason": "looks like telemetry or tracking (0.90)",
+      "source": "judge",
+      "verdict": "block"
+    },
+    "host": "www.site.example",
+    "id": "undecided-allow-all-unjudged-port-name-asks",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.9
+    },
+    "on_undecided": "allow_all",
+    "owner_choices": [],
+    "port": "8443",
+    "program": {
+      "key": "com.apple.tool",
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  },
+  {
+    "expect": {
+      "about": "",
+      "decided_without_judge": false,
+      "expires_hours": null,
+      "judge_calls": 0,
+      "reason": "this is the judge's own program; it cannot be judged (asking would need this connection) and no fixed policy covers it; on_undecided = \"allow_all\" presses Allow for 23 hours",
+      "source": "fallback",
+      "verdict": "allow"
+    },
+    "host": "www.site.example",
+    "id": "undecided-allow-all-judge-own",
+    "judge_scores": {
+      "expected": 0.95,
+      "forbidden": 0.02,
+      "known": 0.97,
+      "telemetry": 0.02
+    },
+    "on_undecided": "allow_all",
+    "owner_choices": [],
+    "port": "443",
+    "program": {
+      "key": "com.apple.omp",
+      "name": "omp",
+      "path": "/opt/tools/bin/omp",
+      "signer": {
+        "kind": "apple"
+      }
+    }
+  }
+]

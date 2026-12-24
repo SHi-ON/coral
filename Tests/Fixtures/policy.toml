@@ -1,0 +1,66 @@
+# Invented policy for golden decision tests. Home directory: /Users/ada
+mode = "watch"
+listen_act = true
+on_undecided = "leave"
+statement = "Allow what a program needs. Do not allow telemetry."
+shared_hosts = ["tenant.example"]
+
+[judge]
+omp = "/opt/tools/bin/omp"
+model = "@judge"
+timeout_seconds = 20
+
+[cutoffs]
+block_telemetry = 0.75
+block_forbidden = 0.70
+allow_telemetry_max = 0.10
+allow_forbidden_max = 0.25
+allow_expected_min = 0.75
+allow_known_min = 0.90
+
+[[about]]
+programs = ["/Applications/Acme.app"]
+signer = "ACME123456"
+text = "Acme is a drawing program."
+
+[[block]]
+reason = "telemetry"
+hosts = ["metrics.example", "203.0.113.0/24", "2001:db8:bad::/48"]
+
+[[block]]
+reason = "Acme may not reach its maker"
+programs = ["/Applications/Acme.app"]
+signer = "ACME123456"
+hosts = ["acme.example"]
+
+[[block]]
+reason = "Mute stays offline"
+programs = ["/Applications/Mute.app"]
+
+[[allow]]
+reason = "code host for every program"
+hosts = ["code.example", "*.cdn.example"]
+
+[[allow]]
+reason = "Acme may reach what it needs"
+signer = "ACME123456"
+
+[[allow]]
+reason = "my own projects"
+programs = ["~/Projects/app-*/", "~/Projects/tool/"]
+
+[[allow]]
+reason = "local tools, ephemeral ports"
+programs = ["/usr/bin/devtool", "/Library/Developer/"]
+signer = "Apple"
+require_signer = true
+hosts = ["127.0.0.0/8", "::1/128", "fd00::/8"]
+ports = ["49152-65535"]
+expires_hours = 23
+
+[[allow]]
+reason = "local tools"
+programs = ["/usr/bin/devtool", "/Library/Developer/"]
+signer = "Apple"
+require_signer = true
+hosts = ["127.0.0.0/8", "::1/128", "fd00::/8"]

@@ -1,0 +1,244 @@
+[
+  {
+    "id": "priority-allow-beats-general-name-block",
+    "program": {
+      "name": "Probe",
+      "path": "/Applications/Probe.app/Contents/MacOS/Probe",
+      "key": "com.example.Probe:Developer ID Application: X (PRBE123456)",
+      "signer": {
+        "kind": "developer",
+        "authority": "Developer ID Application: X (PRBE123456)"
+      }
+    },
+    "host": "a.metrics.example",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": "allow",
+      "reason": "Probe needs the metrics host",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "priority-allow-needs-signer",
+    "program": {
+      "name": "Probe",
+      "path": "/Applications/Probe.app/Contents/MacOS/Probe",
+      "key": "com.example.Probe:Developer ID Application: X (OTHR999999)",
+      "signer": {
+        "kind": "developer",
+        "authority": "Developer ID Application: X (OTHR999999)"
+      }
+    },
+    "host": "metrics.example",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": "block",
+      "reason": "telemetry",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "priority-allow-limited-to-its-hosts",
+    "program": {
+      "name": "Probe",
+      "path": "/Applications/Probe.app/Contents/MacOS/Probe",
+      "key": "com.example.Probe:Developer ID Application: X (PRBE123456)",
+      "signer": {
+        "kind": "developer",
+        "authority": "Developer ID Application: X (PRBE123456)"
+      }
+    },
+    "host": "203.0.113.9",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": "block",
+      "reason": "telemetry",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "general-block-still-applies-to-others",
+    "program": {
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "key": "/opt/unknown/tool",
+      "signer": {
+        "kind": "unsigned"
+      }
+    },
+    "host": "metrics.example",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": "block",
+      "reason": "telemetry",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "any-host-priority-name",
+    "program": {
+      "name": "Acme",
+      "path": "/Applications/Acme.app/Contents/MacOS/Acme",
+      "key": "com.example.Acme:Developer ID Application: X (ACME123456)",
+      "signer": {
+        "kind": "developer",
+        "authority": "Developer ID Application: X (ACME123456)"
+      }
+    },
+    "host": "metrics.example",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": "allow",
+      "reason": "Acme may reach every address",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "program-block-beats-priority-allow",
+    "program": {
+      "name": "Acme",
+      "path": "/Applications/Acme.app/Contents/MacOS/Acme",
+      "key": "com.example.Acme:Developer ID Application: X (ACME123456)",
+      "signer": {
+        "kind": "developer",
+        "authority": "Developer ID Application: X (ACME123456)"
+      }
+    },
+    "host": "api.acme.example",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": "block",
+      "reason": "Acme may not reach its maker",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "any-host-priority-bare-ipv4-over-general-cidr",
+    "program": {
+      "name": "Acme",
+      "path": "/Applications/Acme.app/Contents/MacOS/Acme",
+      "key": "com.example.Acme:Developer ID Application: X (ACME123456)",
+      "signer": {
+        "kind": "developer",
+        "authority": "Developer ID Application: X (ACME123456)"
+      }
+    },
+    "host": "203.0.113.9",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": "allow",
+      "reason": "Acme may reach every address",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "any-host-bare-ip-despite-program-forbidden-hosts",
+    "program": {
+      "name": "Acme",
+      "path": "/Applications/Acme.app/Contents/MacOS/Acme",
+      "key": "com.example.Acme:Developer ID Application: X (ACME123456)",
+      "signer": {
+        "kind": "developer",
+        "authority": "Developer ID Application: X (ACME123456)"
+      }
+    },
+    "host": "198.51.100.7",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": "allow",
+      "reason": "Acme may reach every address",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "any-host-bare-ipv6",
+    "program": {
+      "name": "Acme",
+      "path": "/Applications/Acme.app/Contents/MacOS/Acme",
+      "key": "com.example.Acme:Developer ID Application: X (ACME123456)",
+      "signer": {
+        "kind": "developer",
+        "authority": "Developer ID Application: X (ACME123456)"
+      }
+    },
+    "host": "2001:db8::7",
+    "port": "8443",
+    "expect": {
+      "fixed_verdict": "allow",
+      "reason": "Acme may reach every address",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "any-host-name",
+    "program": {
+      "name": "fetch",
+      "path": "/opt/fetcher/bin/fetch",
+      "key": "/opt/fetcher/bin/fetch",
+      "signer": {
+        "kind": "unsigned"
+      }
+    },
+    "host": "anything.example",
+    "port": "22",
+    "expect": {
+      "fixed_verdict": "allow",
+      "reason": "Fetcher may reach every address",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "any-host-without-priority-yields-to-general-block",
+    "program": {
+      "name": "fetch",
+      "path": "/opt/fetcher/bin/fetch",
+      "key": "/opt/fetcher/bin/fetch",
+      "signer": {
+        "kind": "unsigned"
+      }
+    },
+    "host": "metrics.example",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": "block",
+      "reason": "telemetry",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "any-host-without-priority-bare-ip",
+    "program": {
+      "name": "fetch",
+      "path": "/opt/fetcher/bin/fetch",
+      "key": "/opt/fetcher/bin/fetch",
+      "signer": {
+        "kind": "unsigned"
+      }
+    },
+    "host": "198.51.100.7",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": "allow",
+      "reason": "Fetcher may reach every address",
+      "expires_hours": null
+    }
+  },
+  {
+    "id": "any-host-other-program-not-covered",
+    "program": {
+      "name": "tool",
+      "path": "/opt/unknown/tool",
+      "key": "/opt/unknown/tool",
+      "signer": {
+        "kind": "unsigned"
+      }
+    },
+    "host": "anything.example",
+    "port": "443",
+    "expect": {
+      "fixed_verdict": null,
+      "reason": null,
+      "expires_hours": null
+    }
+  }
+]

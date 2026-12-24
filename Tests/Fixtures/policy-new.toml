@@ -1,0 +1,31 @@
+# Invented policy for the two REQUESTED features. Not produced by the Rust code.
+statement = "Allow what a program needs. Do not allow telemetry."
+
+[[block]]
+reason = "telemetry"
+hosts = ["metrics.example", "203.0.113.0/24"]
+
+[[block]]
+reason = "Acme may not reach its maker"
+programs = ["/Applications/Acme.app"]
+signer = "ACME123456"
+hosts = ["acme.example"]
+
+[[allow]]
+reason = "Probe needs the metrics host"
+programs = ["/Applications/Probe.app"]
+signer = "PRBE123456"
+require_signer = true
+hosts = ["metrics.example"]
+over_general_blocks = true
+
+[[allow]]
+reason = "Acme may reach every address"
+signer = "ACME123456"
+any_host = true
+over_general_blocks = true
+
+[[allow]]
+reason = "Fetcher may reach every address"
+programs = ["/opt/fetcher/"]
+any_host = true
