@@ -492,7 +492,7 @@ import Testing
         #expect(h.status()?.screenLockedSince != nil, "status says since when locked")
         h.session.state.update { $0 = .usable }
         await h.step(seconds: 2)
-        await h.spin { h.presses.count == 3 }
+        await h.stepUntil({ h.presses.count == 3 }, seconds: 300)
         #expect(h.presses.count == 3)
         #expect(
             h.presses.allSatisfy { change in
@@ -502,7 +502,7 @@ import Testing
                 return false
             })
         await h.step(seconds: 76)
-        await h.spin { h.presses.count == 5 }
+        await h.stepUntil({ h.presses.count == 5 }, seconds: 300)
         #expect(h.presses.count == 5)
         #expect(
             h.presses.suffix(2).allSatisfy { change in
@@ -567,10 +567,12 @@ import Testing
         let run = h.start(listener)
         await h.park()
         await h.step(seconds: 1)
-        await h.spin { h.presses.count == 1 }
+        // The budget stays inside the judge's 6.9 s late window, so the judged alert cannot
+        // answer and press first while the fixed one is still landing.
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 5)
         #expect(h.presses == [.press(.allow, fixed.id.window)])
         await h.step(seconds: 7)
-        await h.spin { h.presses.count == 2 }
+        await h.stepUntil({ h.presses.count == 2 }, seconds: 300)
         #expect(
             h.presses == [
                 .press(.allow, fixed.id.window), .press(.allow, judged.id.window),
@@ -591,7 +593,7 @@ import Testing
         let run = h.start(listener)
         await h.park()
         await h.step(seconds: 10)
-        await h.spin { h.verifier.faults.count(of: .verify) >= 35 }
+        await h.stepUntil({ h.verifier.faults.count(of: .verify) >= 35 }, seconds: 30)
         #expect(h.presses.isEmpty)
         for number in 1...35 { h.verifyOK(pid: Int32(3000 + number)) }
         await h.stepUntil({ h.presses.count == 35 }, seconds: 300)
@@ -633,7 +635,7 @@ import Testing
         for _ in 0..<1000 { await Task.yield() }
         #expect(b.windowsFake.faults.count(of: .list) == 0, "second listener has not started")
         first?.release()
-        await b.spin { b.windowsFake.faults.count(of: .list) >= 1 }
+        await b.stepUntil({ b.windowsFake.faults.count(of: .list) >= 1 }, seconds: 30)
         #expect(b.windowsFake.faults.count(of: .list) >= 1, "second listener takes over")
         if let listenerB = bListener.value {
             await b.stop(listenerB, Task { await bRun.value })
@@ -663,13 +665,14 @@ import Testing
         let run = h.start(listener)
         await h.park()
         await h.step(seconds: 3)
-        await h.spin { h.notifier.state.value.posted.contains(.permissionLost) }
+        await h.stepUntil(
+            { h.notifier.state.value.posted.contains(.permissionLost) }, seconds: 300)
         #expect(h.status()?.permission == .missing)
         #expect(h.notifier.state.value.posted.filter { $0 == .permissionLost }.count == 1)
         #expect(h.presses.isEmpty)
         h.windowsFake.state.update { $0.unavailable = nil }
         await h.step(seconds: 1)
-        await h.spin { h.presses.count == 1 }
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 300)
         #expect(h.presses == [.press(.allow, snap.id.window)])
         #expect(h.status()?.permission == .granted)
         #expect(h.notifier.state.value.posted.filter { $0 == .permissionLost }.count == 1)
@@ -715,17 +718,18 @@ import Testing
         }
         h.windowsFake.state.update { $0.lulu = ListenerTests.lulu2 }
         await h.step(seconds: 1)
-        await h.spin {
-            if case .luluRestarted = h.notifier.state.value.posted.last { return true }
-            return false
-        }
+        await h.stepUntil(
+            {
+                if case .luluRestarted = h.notifier.state.value.posted.last { return true }
+                return false
+            }, seconds: 300)
         #expect(h.notifier.state.value.posted.count == 1)
         if case .luluRestarted(let rules) = h.notifier.state.value.posted.last {
             #expect(rules.map(\.uuid) == ["new-passive"])
         }
         h.windowsFake.state.update { $0.lulu = ListenerTests.lulu3 }
         await h.step(seconds: 1)
-        await h.spin { h.notifier.state.value.posted.count == 2 }
+        await h.stepUntil({ h.notifier.state.value.posted.count == 2 }, seconds: 300)
         if case .luluRestarted(let rules) = h.notifier.state.value.posted.last {
             #expect(rules.isEmpty, "the same rule is reported once, not again")
         }
@@ -748,12 +752,9 @@ import Testing
         h.policyBox.update { $0 = Data(Harness.policyText(blockSite: true).utf8) }
         await h.step(seconds: 1)
         h.judge.faults.release(.judge)
-        for _ in 0..<20 where h.presses.count < 1 {
-            await h.step(seconds: 1)
-        }
-        await h.spin { h.presses.count == 1 }
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 300)
         #expect(h.presses == [.press(.block, snap.id.window)], "the late allow answer changes nothing")
-        await h.spin { h.logLines().contains { $0.verdict == .block } }
+        await h.stepUntil({ h.logLines().contains { $0.verdict == .block } }, seconds: 300)
         #expect(h.logLines().contains { $0.verdict == .block })
         #expect(!h.logLines().contains { $0.verdict == .allow })
         await h.stop(listener, run)
@@ -769,7 +770,7 @@ import Testing
         let listener = h.makeListener()
         let run = h.start(listener)
         await h.park()
-        await h.spin { h.status() != nil }
+        await h.stepUntil({ h.status() != nil }, seconds: 30)
         await h.step(seconds: 1)
         let first = h.status()
         #expect(first?.permission == .granted)
@@ -798,7 +799,7 @@ import Testing
         let listener = h.makeListener()
         let run = h.start(listener)
         await h.park()
-        await h.spin { h.presses.count == 1 }
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
         #expect(h.journal.state.value.journal.intent != nil, "intent written before the press")
         let statusBefore = try? Data(contentsOf: h.paths.status)
         let logBefore = try? Data(contentsOf: h.paths.decisionLog)
@@ -832,13 +833,14 @@ import Testing
         let run = h.start(listener)
         await h.park()
         await h.step(seconds: 2)
-        await h.spin { h.logLines().contains { $0.reason.contains("would allow") } }
+        await h.stepUntil(
+            { h.logLines().contains { $0.reason.contains("would allow") } }, seconds: 300)
         #expect(h.presses.isEmpty)
         #expect(
             !h.windowsFake.state.value.changes.contains { if case .openDetails = $0 { true } else { false } })
         h.ledger.state.update { $0.on = true }
         await h.step(seconds: 1)
-        await h.spin { h.presses.count == 1 }
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 300)
         #expect(h.presses == [.press(.allow, snap.id.window)])
         await h.stop(listener, run)
     }
@@ -860,12 +862,13 @@ import Testing
         #expect(h.windowsFake.faults.count(of: .list) > 0, "Coral still reads and reports")
         #expect(h.journal.state.value.stop?.reason.contains("signature") == true)
         #expect(h.status() != nil)
-        await h.spin {
-            h.notifier.state.value.posted.contains {
-                if case .stopped(let reason) = $0 { return reason.contains("signature") }
-                return false
-            }
-        }
+        await h.stepUntil(
+            {
+                h.notifier.state.value.posted.contains {
+                    if case .stopped(let reason) = $0 { return reason.contains("signature") }
+                    return false
+                }
+            }, seconds: 300)
         #expect(!h.logLines().contains { $0.verdict == .allow || $0.verdict == .block })
         await h.stop(listener, run)
     }
@@ -933,7 +936,7 @@ import Testing
         let listener = h.makeListener()
         let run = h.start(listener)
         await h.park()
-        await h.spin { gate.enteredPress.value }
+        await h.stepUntil({ gate.enteredPress.value }, seconds: 30)
         let listsAtGate = h.windowsFake.faults.count(of: .list)
         let readsAtGate = h.windowsFake.faults.count(of: .read)
         let ledgerAtGate = counting.calls.value
@@ -946,8 +949,8 @@ import Testing
         #expect(counting.calls.value == ledgerAtGate, "no ledger entry while the press is in flight")
         #expect(gate.maxInside.value == 1, "driver entries never overlap")
         gate.gate.signal()
-        await h.spin { h.presses.count == 1 }
-        await h.spin { h.logLines().contains { $0.verdict == .allow } }
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 300)
+        await h.stepUntil({ h.logLines().contains { $0.verdict == .allow } }, seconds: 300)
         #expect(gate.maxInside.value == 1)
         await h.stop(listener, run)
     }
