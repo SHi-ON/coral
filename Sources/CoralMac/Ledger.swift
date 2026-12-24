@@ -233,7 +233,7 @@ public final class Ledger: LedgerStore {
             OwnerChoice(
                 key: row.text(0), path: row.text(1), host: row.text(2), port: row.text(3),
                 action: row.text(4) == "allow" ? .allow : .block,
-                expiration: try Self.value(StoredExpiration.self, row.text(5)).expiration)
+                expiration: try Self.value(StoredRule.self, row.text(5)).rule.expiration)
         }
     }
 
@@ -435,11 +435,6 @@ private struct StoredDecision: Codable {
         return Decision(
             verdict: verdict, source: source, reason: reason, scores: scores?.scores, basis: basis)
     }
-}
-
-/// The one field of `rule_json` that an owner choice needs.
-private struct StoredExpiration: Decodable {
-    var expiration: Int?
 }
 
 /// `rule_json`. Keys of older versions that Coral does not use are ignored.

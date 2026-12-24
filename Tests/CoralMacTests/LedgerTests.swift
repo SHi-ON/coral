@@ -342,6 +342,18 @@ private func mode(_ path: String) throws -> Int {
         #expect(try ledger.withPressLock { $0.ownerChoices.map(\.expiration) } == [expiration])
     }
 
+    @Test("A partial rule_json throws for owner choices instead of dropping the expiry")
+    func partialRuleJSONThrowsForOwnerChoices() throws {
+        let scratch = try Scratch()
+        let ledger = try scratch.open()
+        var expiring = rule()
+        expiring.expiration = 2_000_000
+        _ = try ledger.record(expiring, decision(.allow, .owner), at: start)
+        #expect(try ledger.ownerChoices().map(\.expiration) == [2_000_000])
+        try scratch.raw(#"UPDATE entries SET rule_json = '{"uuid":"x"}'"#)
+        #expect(throws: (any Error).self) { try ledger.ownerChoices() }
+    }
+
     @Test("C11.24: the lookup by key, host and port uses the extra index")
     func lookupIndex() throws {
         let scratch = try Scratch()
