@@ -126,7 +126,7 @@ Within one step the first match in file order wins.
 
 **Owner decisions** are (a) ledger entries with source owner and verdict allow or block, and (b) LuLu rules of type user that are enabled and not temporary. Rules that Coral itself saved never count, and neither does a broad old Allow (an allow rule with host or port `*`, or with `*` or `/` in the host). All block rules of the owner count. Duplicates on key, program, host, port and action count once.
 
-Same program: a non-empty key of the decision equals the program's key (or both are paths that are equal after `/private` spelling is normalized), or its program is the program's path, or its program is the display name (this can only make blocks stricter).
+Same program: a non-empty key of the decision equals the program's key (or both are paths that are equal after `/private` spelling is normalized); for a block only, its program may also be the program's path or its display name (this can only make blocks stricter). An allow never counts by path or name alone.
 
 Related host: decision host `*` only with the same program. Name and name: equal, or either is a subdomain of the other. Address and address: equal. Address and range: contained. Range and range: one contains the other. Pattern against name or address: `*.s` covers `s` and its subdomains; otherwise unescape `\.`, drop a leading `^` and trailing `$`, then compare as equal, as a `*` glob, or by the literal tail after the last `*` as a suffix.
 

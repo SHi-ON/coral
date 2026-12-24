@@ -408,6 +408,17 @@ private func fixturePolicy(_ name: String, undecided: String? = nil) throws -> P
         )
     }
 
+    @Test func anEmptyKeyOwnerAllowMatchesNoProgramByPathAlone() throws {
+        let replaced = developer("/opt/unknown/tool")
+        let allow = OwnerChoice(
+            key: "", path: "/opt/unknown/tool", host: "a.example", port: "443", action: .allow)
+        #expect(try match(policy(""), "a.example", program: replaced, owner: [allow]) == nil)
+        let block = OwnerChoice(
+            key: "", path: "/opt/unknown/tool", host: "a.example", port: "443", action: .block)
+        #expect(
+            try match(policy(""), "a.example", program: replaced, owner: [block])?.step == .ownerBlock)
+    }
+
     @Test func anEmptyOwnerPathMatchesNoProgramByNameOrPath() throws {  // C5.10
         var nameless = unsigned("/opt/p")
         nameless.name = ""

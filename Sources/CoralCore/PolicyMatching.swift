@@ -317,8 +317,8 @@ private func isOwnerPath(_ left: String, _ right: String) -> Bool {
 }
 
 extension OwnerChoice {
-    /// The same program. By path or display name only where that makes things stricter, or where the
-    /// decision has no key: an allow must not carry over to another program at the same path.
+    /// The same program. By path or display name only for a block, where that makes things stricter:
+    /// an allow must not carry over to another program at the same path, so it needs a matching key.
     fileprivate func isFor(_ program: Program) -> Bool {
         if !key.isEmpty {
             if key == program.key { return true }
@@ -326,7 +326,7 @@ extension OwnerChoice {
                 return true
             }
         }
-        guard action == .block || key.isEmpty else { return false }
+        guard action == .block else { return false }
         let byPath = !path.isEmpty && isOwnerPath(path, program.path)
         let byName = action == .block && !program.name.isEmpty && path == program.name
         return byPath || byName
