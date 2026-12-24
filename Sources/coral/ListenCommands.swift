@@ -7,7 +7,8 @@ struct Listen: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "listen",
         abstract: "Switch Coral on or off, or check the open LuLu windows without changing anything.",
-        subcommands: [ListenOn.self, ListenOff.self, ListenCheck.self])
+        subcommands: [ListenOn.self, ListenOff.self, ListenCheck.self, ListenRun.self],
+        defaultSubcommand: ListenRun.self)
 }
 
 /// `coral listen on`: set the switch on and remove the stop file. The journal is never touched;
