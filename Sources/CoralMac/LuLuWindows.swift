@@ -311,9 +311,7 @@ struct RealAXSource: AXSource {
     }
 
     func application(pid: Int32) -> (any AXNode)? {
-        let element = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(element, 0.5)
-        return RealAXNode(element)
+        RealAXNode(AXUIElementCreateApplication(pid))
     }
 
     func focused(in app: any AXNode) -> (any AXNode)? {
@@ -361,8 +359,40 @@ struct RealAXSource: AXSource {
 final class RealAXNode: AXNode {
     let element: AXUIElement
 
+    /// Every element bounds its calls at half a second (spec-live §2.1), not only the
+    /// application element: walk budgets are checked between calls, so one slow child
+    /// call must not stall the listener for the system-default timeout. The applier is a
+    /// seam for tests; production always applies the real call.
+    static let messagingTimeout: Float = 0.5
+    static let timeoutApplier = MessagingTimeoutApplier()
+
+    /// The timeout setter behind a lock, so tests can record instead of applying.
+    final class MessagingTimeoutApplier: @unchecked Sendable {
+        private let lock = NSLock()
+        private var apply: (AXUIElement, Float) -> Void = { element, timeout in
+            _ = AXUIElementSetMessagingTimeout(element, timeout)
+        }
+
+        func current() -> (AXUIElement, Float) -> Void {
+            lock.lock()
+            defer { lock.unlock() }
+            return apply
+        }
+
+        func set(_ apply: @escaping (AXUIElement, Float) -> Void) {
+            lock.lock()
+            defer { lock.unlock() }
+            self.apply = apply
+        }
+
+        func call(_ element: AXUIElement, _ timeout: Float) {
+            current()(element, timeout)
+        }
+    }
+
     init(_ element: AXUIElement) {
         self.element = element
+        Self.timeoutApplier.call(element, Self.messagingTimeout)
     }
 
     func matches(_ other: any AXNode) -> Bool {

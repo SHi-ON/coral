@@ -1,5 +1,7 @@
+import ApplicationServices
 import CoralCore
 import CoralTestSupport
+import Foundation
 import Testing
 
 @testable import CoralMac
@@ -561,5 +563,18 @@ import Testing
         #expect(list.complete)
         #expect(list.alertOnScreen)
         #expect(list.listedAt == clock.uptimeTicks)
+    }
+
+    @Test("S3: every real element gets the 0.5 s messaging timeout when it is created")
+    func messagingTimeoutOnEveryElement() {
+        let timeouts = Locked<[Float]>([])
+        let previous = RealAXNode.timeoutApplier.current()
+        RealAXNode.timeoutApplier.set { _, timeout in timeouts.update { $0.append(timeout) } }
+        defer { RealAXNode.timeoutApplier.set(previous) }
+
+        let element = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
+        let node = RealAXNode(element)
+        #expect(node.element === element)
+        #expect(timeouts.value == [0.5])
     }
 }
