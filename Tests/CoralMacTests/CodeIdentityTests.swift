@@ -128,6 +128,38 @@ private func spawn(_ path: String, _ arguments: [String]) throws -> Process {
     return child
 }
 
+/// Spawns `sleep` for an hour and returns once the kernel reports this executable's path for
+/// its pid: exec has finished and the start time exists, so a window taken afterwards cannot
+/// precede the start. A sleeping process needs no CPU to stay alive and each test terminates
+/// it in a defer, so the hour costs nothing; it only has to outlive verification whatever the
+/// load. The verifiers in the running tests allow 60 seconds, a sixtieth of the lifetime, and
+/// straight-line code separates spawn from verification, so load would have to starve the
+/// test thread for the better part of an hour to break the rendezvous.
+private func spawnRunning(_ path: String) throws -> Process {
+    let child = try spawn(path, ["3600"])
+    let canonical = URL(filePath: path).resolvingSymlinksInPath().path(percentEncoded: false)
+    let spellings = Set([path, canonical].map(LuLuPathForm.normalized))
+    let table = SystemProcessTable()
+    // Synchronous on purpose: no suspension between spawning and this rendezvous.
+    while child.isRunning,
+        !spellings.contains(
+            LuLuPathForm.normalized(table.path(pid: child.processIdentifier) ?? ""))
+    {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    return child
+}
+
+/// Terminates a spawned child and waits for it by polling, not waitUntilExit: resuming after
+/// `await verify` may land on another thread than the spawning one, and waitUntilExit pumps
+/// the current thread's runloop, not the spawning thread's.
+private func stop(_ child: Process) {
+    child.terminate()
+    while child.isRunning {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+}
+
 private struct Copied {
     let folder: TemporaryFolder
     let url: URL
@@ -343,12 +375,9 @@ private func toolchainSwiftc() -> String {
 }
 
 @Test func verifiesRunningAppleBinary() async throws {
-    let child = try spawn("/bin/sleep", ["5"])
-    defer {
-        child.terminate()
-        child.waitUntilExit()
-    }
-    let verifier = SystemProgramVerifier()
+    let child = try spawnRunning("/bin/sleep")
+    defer { stop(child) }
+    let verifier = SystemProgramVerifier(timeout: .seconds(60))
     let outcome = await verifier.verify(
         VerificationRequest(
             pid: child.processIdentifier, path: "/bin/sleep",
@@ -390,12 +419,13 @@ private func toolchainSwiftc() -> String {
 
 @Test func verifiesRunningUnsignedCopy() async throws {
     let copy = try copiedBinary(codesignArguments: ["--remove-signature"])
-    let child = try spawn(copy.url.path(percentEncoded: false), ["5"])
-    defer {
-        child.terminate()
-        child.waitUntilExit()
-    }
-    let verifier = SystemProgramVerifier()
+    let child = try spawnRunning(copy.url.path(percentEncoded: false))
+    defer { stop(child) }
+    // The checker's bound for this test, still a bound: a genuinely hung Security check fails
+    // at 60 seconds. The production 10 seconds left load-starved checks no margin, and the
+    // child's hour in spawnRunning stays sixty times beyond it, so neither limit can fire
+    // first merely because the machine is busy.
+    let verifier = SystemProgramVerifier(timeout: .seconds(60))
     let outcome = await verifier.verify(
         VerificationRequest(
             pid: child.processIdentifier, path: copy.shown,
@@ -411,12 +441,9 @@ private func toolchainSwiftc() -> String {
 
 @Test func verifiesRunningAdhocCopy() async throws {
     let copy = try copiedBinary(codesignArguments: ["-s", "-", "-f"])
-    let child = try spawn(copy.url.path(percentEncoded: false), ["5"])
-    defer {
-        child.terminate()
-        child.waitUntilExit()
-    }
-    let verifier = SystemProgramVerifier()
+    let child = try spawnRunning(copy.url.path(percentEncoded: false))
+    defer { stop(child) }
+    let verifier = SystemProgramVerifier(timeout: .seconds(60))
     let outcome = await verifier.verify(
         VerificationRequest(
             pid: child.processIdentifier, path: copy.shown,
