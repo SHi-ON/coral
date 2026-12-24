@@ -361,6 +361,81 @@ private func mode(_ path: String) throws -> Int {
         #expect(try ledger.history(id).first?.decision.scores == judged.scores)
     }
 
+    @Test("C12.12: a saved judge answer is reused for its exact host and port, not for another port")
+    func savedAnswerOnlyForItsHostAndPort() throws {
+        let scratch = try Scratch()
+        let ledger = try scratch.open()
+        let policy = try Policy(
+            data: Data(
+                """
+                statement = "Allow what a program needs."
+                on_undecided = "allow_all"
+                [judge]
+                omp = "/opt/tools/bin/omp"
+                model = "@judge"
+                """.utf8), home: "/Users/ada")
+        let now = start.addingTimeInterval(3600)
+        let high = Scores(telemetry: 0.97, forbidden: 0.90, expected: 0.90, known: 0.90)
+        var judged = decision(.block, .judge, scores: high)
+        judged.basis = Decide.basis(policy: policy, about: "")
+        let id = try ledger.record(rule(), judged, at: start)
+        try ledger.markApplied(id, savedRuleID: nil)
+
+        let program = Program(
+            key: "com.example.tool", path: "/opt/example/tool", name: "tool",
+            signer: .developer("Example Signer/One"))
+        // The caller contract in Decide.Context.saved: the ledger's saved answer for this
+        // exact connection, looked up by key, host and port. Reuse within 23 h, with the
+        // same basis, applied, is Decide's (C8.16); only the host and port boundary is
+        // sharpened here.
+        func decide(host: String, port: UInt16) throws -> DecisionAnswer {
+            let endpoint = Endpoint(shown: host, address: nil, port: port, transport: "TCP")
+            let snapshot = AlertSnapshot(
+                id: AlertID(
+                    window: WindowToken(
+                        lulu: ProcessIdentity(pid: 7, startSeconds: 1, startMicroseconds: 2), number: 3),
+                    fingerprint: "fp"),
+                pid: 42, name: program.name, path: program.path, args: "", timeStamp: "t",
+                endpoint: endpoint, scope: .remoteEndpoint, duration: .always)
+            let input = DecisionInput(snapshot: snapshot, program: program)
+            let entry = try ledger.entry(
+                for: ConnectionKey(
+                    key: program.key, path: program.path, signer: program.signer, host: host,
+                    port: String(port)))
+            let saved = entry.flatMap { found in
+                found.decision.scores.map {
+                    Decide.SavedScores(
+                        scores: $0, basis: found.decision.basis ?? "", decided: found.decided,
+                        applied: found.applied)
+                }
+            }
+            return Decide.decide(
+                input,
+                in: Decide.Context(policy: policy, saved: saved, home: "/Users/ada", now: now))
+        }
+
+        let reused = try decide(host: "example.com", port: 443)
+        guard case .decided(let reusedDecision) = reused else {
+            Issue.record("saved answer was not reused on its own port: \(reused)")
+            return
+        }
+        #expect(reusedDecision.verdict == .block)
+        #expect(reusedDecision.source == .judge)
+        #expect(reusedDecision.scores == high)
+
+        let otherPort = try decide(host: "example.com", port: 8443)
+        guard case .needsJudge(let queries) = otherPort else {
+            Issue.record("saved answer was reused on another port: \(otherPort)")
+            return
+        }
+        #expect(queries.first?.port == 8443)
+
+        guard case .needsJudge = try decide(host: "other.example", port: 443) else {
+            Issue.record("saved answer was reused for another host")
+            return
+        }
+    }
+
     enum Command: CaseIterable { case off, block, allow }
 
     @Test("A command waits while the press lock is held", arguments: Command.allCases)

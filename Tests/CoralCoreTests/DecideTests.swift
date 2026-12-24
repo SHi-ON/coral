@@ -263,6 +263,33 @@ import Testing
         #expect(decision.reason.hasPrefix("anyone can rent a name like this host"))
     }
 
+    @Test(
+        "C7.14 a fixed allow for a shared host allows at once, though the protective question would refuse a judge allow"
+    )
+    func fixedAllowForSharedHost() throws {
+        let policy = try Self.policy(
+            extra: "shared_hosts = [\"internal.example\"]",
+            entries: """
+                [[allow]]
+                reason = "fixed shared allow"
+                hosts = ["internal.example", "s3.amazonaws.com"]
+                """)
+        for host in ["app.internal.example", "bucket.s3.amazonaws.com"] {
+            let answer = Decide.decide(
+                Self.input(program: Self.developer(), host: host), in: Self.context(policy))
+            guard case .decided(let fixed) = answer else {
+                Issue.record("fixed allow for shared host \(host) was not decided at once: \(answer)")
+                continue
+            }
+            #expect(fixed.verdict == .allow)
+            #expect(fixed.source == .policy)
+            #expect(fixed.reason == "fixed shared allow")
+            #expect(fixed.duration == .always)
+            #expect(fixed.scores == nil)
+            #expect(fixed.basis == nil)
+        }
+    }
+
     @Test("C7.17 blocking scores block under every protective question and setting")
     func highAlwaysBlocks() throws {
         let cases: [(Program, String)] = [

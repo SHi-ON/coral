@@ -1174,6 +1174,48 @@ private struct Driver {
         #expect(d.records(for: w).map(\.outcome) == [.left(.processChanged), .closedEnded])
     }
 
+    @Test("C12.5: a name shown for the same process 600 s ago is still a candidate, at 601 s it is not")
+    func shownNameLastsTenMinutesForItsProcessOnly() {
+        var d = Driver()
+        d.holdDecides = true
+        d.start()
+        let named = token(1)
+        d.addWindow(
+            named, snapshot: makeSnapshot(named, pid: 4242, host: "shown.example", stamp: "10:00:01"))
+        d.tick(seconds: 1)
+        // The same process, 600 seconds after the name was shown.
+        let atLimit = token(2)
+        d.addWindow(
+            atLimit,
+            snapshot: makeSnapshot(atLimit, pid: 4242, host: "198.51.100.44", stamp: "10:00:02"))
+        d.tick(seconds: 600)
+        #expect(
+            d.pendingDecides.first { $0.1.snapshot.id.window == atLimit }?.1.shownNames
+                == ["shown.example"])
+        // Another process of the same program, and another program altogether.
+        let otherProcess = token(3)
+        d.addWindow(
+            otherProcess,
+            snapshot: makeSnapshot(
+                otherProcess, pid: 4243, host: "198.51.100.44", stamp: "10:00:03"))
+        let otherProgram = token(4)
+        d.addWindow(
+            otherProgram,
+            snapshot: makeSnapshot(
+                otherProgram, pid: 4244, path: "/opt/invented/other", host: "198.51.100.44",
+                stamp: "10:00:04"))
+        d.tick(seconds: 0)
+        #expect(d.pendingDecides.first { $0.1.snapshot.id.window == otherProcess }?.1.shownNames == [])
+        #expect(d.pendingDecides.first { $0.1.snapshot.id.window == otherProgram }?.1.shownNames == [])
+        // The same process again, 601 seconds after the name was shown.
+        let pastLimit = token(5)
+        d.addWindow(
+            pastLimit,
+            snapshot: makeSnapshot(pastLimit, pid: 4242, host: "198.51.100.44", stamp: "10:00:05"))
+        d.tick(seconds: 1)
+        #expect(d.pendingDecides.first { $0.1.snapshot.id.window == pastLimit }?.1.shownNames == [])
+    }
+
     @Test func unknownEndpointIsLeftWithoutVerification() {
         var d = Driver()
         d.start(switchOn: false)
