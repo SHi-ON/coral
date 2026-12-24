@@ -433,10 +433,24 @@ import Testing
             }
         }
 
-        func spin(until condition: @Sendable () -> Bool) async {
-            for _ in 0..<200_000 {
+        func spin(until condition: @Sendable () -> Bool, budget: Int = 200_000) async {
+            for _ in 0..<budget {
                 if condition() { return }
                 await Task.yield()
+            }
+        }
+
+        /// One tick at a time, yielding between ticks so spawned work can land, until the condition
+        /// holds or the fake-time budget runs out. Spawned verify and press work needs scheduling,
+        /// not fake time, but a retry only becomes due on a tick, so neither advancing in bulk nor
+        /// yielding at a frozen clock can be relied on. The budget is several times the book's
+        /// longest retry pause (30 s); reachable conditions are met long before it runs out.
+        func stepUntil(_ condition: @Sendable () -> Bool, seconds: Int) async {
+            for _ in 0..<(seconds * 2) {
+                if condition() { return }
+                clock.advance(by: .milliseconds(500))
+                await clock.waitForSleepers(1)
+                await spin(until: condition, budget: 1_000)
             }
         }
 
@@ -502,30 +516,40 @@ import Testing
 
     // MARK: - L02/L03: judge scheduling does not block policy alerts
 
-    @Test("L02 hanging judge calls (4 at a time) do not delay a policy alert")
+    @Test("L02 20 hanging judge calls do not delay a policy alert, and every call gets its turn")
     func hangingJudgeDoesNotBlockPolicy() async {
         let h = Harness()
         let fixed = h.snapshot(number: 1, pid: 1101)
         h.addWindow(fixed)
         h.verifyOK(pid: 1101)
-        for number in 2...5 {
+        var judged: [AlertSnapshot] = []
+        for number in 2...21 {
             let pid = Int32(1100 + number)
-            h.addWindow(h.snapshot(number: UInt64(number), pid: pid, host: "www\(number).site.example"))
+            let snapshot = h.snapshot(
+                number: UInt64(number), pid: pid, host: "www\(number).site.example")
+            h.addWindow(snapshot)
             h.verifyOK(pid: pid, program: ListenerTests.developerProgram)
+            judged.append(snapshot)
         }
         h.judge.faults.set(.hang, on: .judge)
         let listener = h.makeListener()
         let run = h.start(listener)
         await h.park()
-        await h.judge.faults.waitUntilHung(.judge, count: 4)
-        await h.spin { h.presses.count == 1 }
-        #expect(h.presses == [.press(.allow, fixed.id.window)])
+        await h.judge.faults.waitUntilHung(.judge, count: 20)
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
+        #expect(
+            h.presses == [.press(.allow, fixed.id.window)],
+            "the policy alert presses while the judge hangs")
+        #expect(h.judge.faults.count(of: .judge) == 20, "all 20 judge calls are hanging")
         h.judge.faults.release(.judge)
-        for _ in 0..<30 where h.presses.count < 5 {
-            await h.step(seconds: 1)
-        }
-        await h.spin { h.presses.count == 5 }
-        #expect(h.presses.count == 5)
+        await h.stepUntil({ h.presses.count == 21 }, seconds: 300)
+        #expect(h.presses.count == 21, "every hanging call answered and pressed afterwards")
+        let tokens = Set(
+            h.presses.compactMap { change -> WindowToken? in
+                if case .press(_, let token) = change { return token }
+                return nil
+            })
+        #expect(tokens == Set(([fixed] + judged).map(\.id.window)))
         await h.stop(listener, run)
     }
 
@@ -570,10 +594,7 @@ import Testing
         await h.spin { h.verifier.faults.count(of: .verify) >= 35 }
         #expect(h.presses.isEmpty)
         for number in 1...35 { h.verifyOK(pid: Int32(3000 + number)) }
-        for _ in 0..<40 where h.presses.count < 35 {
-            await h.step(seconds: 1)
-        }
-        await h.spin { h.presses.count == 35 }
+        await h.stepUntil({ h.presses.count == 35 }, seconds: 300)
         #expect(h.presses.count == 35)
         let tokens = Set(
             h.presses.compactMap { change -> WindowToken? in
