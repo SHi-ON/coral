@@ -148,6 +148,12 @@ public actor Listener {
     /// Tick count for the watchdog (4.3). Readable from any thread.
     public nonisolated var progress: UInt64 { progressBox.withLock { $0 } }
 
+    private let checkCounts: @Sendable () -> (busy: Int, abandoned: Int)
+
+    /// Check-thread counts for the watchdog (4.3), read without waiting for this actor:
+    /// the counts live on the check threads. Zero for a verifier that exposes none.
+    public nonisolated var checkThreadCounts: (busy: Int, abandoned: Int) { checkCounts() }
+
     public init(
         home: String,
         statusURL: URL,
@@ -201,6 +207,10 @@ public actor Listener {
         self.actingAllowed = actingAllowed
         self.press = press
         self.policyBox = box
+        self.checkCounts = {
+            guard let system = verifier as? SystemProgramVerifier else { return (0, 0) }
+            return (system.busyThreads, system.abandonedThreads)
+        }
         self.statusState = ListenStatus(
             pid: pid, ts: Int(wall.now.timeIntervalSince1970))
     }
