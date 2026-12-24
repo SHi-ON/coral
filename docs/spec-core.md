@@ -216,7 +216,7 @@ Reasons under `allow_all`: `judge unsure (R); on_undecided = "allow_all" presses
 1. Every name is blocked by the policy: block, permanent (source `policy`).
 2. Some but not all names are blocked: leave.
 3. None blocked, `leave`: leave.
-4. None blocked, `allow_all`: names the policy allows are remembered, the others are judged together as one judge call. Any judge block gives block. Else any unsure answer: allow 23 h. Else any real allow: allow 23 h. Else any name without a valid answer: allow 1 h.
+4. None blocked, `allow_all`: names the policy allows are remembered, the others are judged together as one judge call. Any judge block gives block. Else, if any name has no valid answer (technical failure or timeout): allow 1 h, because that name was never judged and may be a blocked one sharing the address. Else any real allow: allow 23 h. Else any unsure answer: allow 23 h.
 
 At most 12 names are judged; more leave the alert to be left.
 

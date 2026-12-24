@@ -1379,6 +1379,49 @@ private struct Driver {
         #expect(unlockFx.judgeTickets.map(\.alert.window) == [high, low])
     }
 
+    @Test func endedCloseNeverForTruncatedPath() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w, path: "/opt/invented/tool…"))
+        d.exited.insert(4242)
+        d.tick(seconds: 1)
+        d.tick(seconds: 1)
+        d.tick(seconds: 90)
+        #expect(d.presses.isEmpty)
+        #expect(d.standing(w) == .open)
+    }
+
+    @Test func endedCloseWaitsWhileLiveAlertIsJudged() {
+        var d = Driver()
+        d.wantJudge = true
+        d.holdJudges = true
+        d.decideHook = { input in
+            if input.snapshot.pid == 9202 {
+                return .decided(Decision(verdict: .leave, source: .policy, reason: "sim left"))
+            }
+            return nil
+        }
+        d.start()
+        let live = token(1)
+        let ended = token(2)
+        d.addWindow(live, snapshot: makeSnapshot(live, pid: 9201, host: "live.example", stamp: "10:22:01"))
+        d.addWindow(ended, snapshot: makeSnapshot(ended, pid: 9202, stamp: "10:22:02"))
+        d.tick(seconds: 1)
+        #expect(d.pendingJudges.count == 1)
+        d.exited.insert(9202)
+        d.tick(seconds: 1)
+        d.tick(seconds: 75)
+        #expect(d.manualPresses.isEmpty)
+        d.releaseJudge([.scores(Scores(telemetry: 0, forbidden: 0, expected: 1, known: 1))])
+        #expect(d.manualPresses.count == 1)
+        #expect(d.manualPresses[0].snapshot.id.window == live)
+        d.reportManualPress(.confirmed(savedRuleID: "rule-live"))
+        #expect(d.manualPresses.count == 1)
+        #expect(d.manualPresses[0].purpose == .closeEnded)
+        #expect(d.manualPresses[0].snapshot.id.window == ended)
+    }
+
     @Test func sameEventsReplayedGiveSameEffects() {
         func run() -> (effects: [Effect], alerts: [AlertSummary]) {
             var d = Driver()
