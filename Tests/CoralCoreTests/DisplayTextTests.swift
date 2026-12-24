@@ -24,6 +24,12 @@ import Testing
         #expect(DisplayText.clean(exact, limit: limit) == exact)
     }
 
+    @Test func cutToOneOrNothing() {
+        #expect(DisplayText.clean("tool", limit: 1) == "…")
+        #expect(DisplayText.clean("tool", limit: 0) == "")
+        #expect(DisplayText.clean("", limit: 0) == "")
+    }
+
     @Test func cleanLeavesQuotes() {
         #expect(DisplayText.clean("a \"b\"") == "a \"b\"")
     }

@@ -29,7 +29,9 @@ public enum DisplayText {
                 kept.append(scalar)
             }
         }
-        guard let limit, kept.count > limit else { return String(kept) }
+        guard let limit else { return String(kept) }
+        if limit <= 0 { return "" }
+        guard kept.count > limit else { return String(kept) }
         return String(String.UnicodeScalarView(kept.prefix(limit - 1))) + "…"
     }
 

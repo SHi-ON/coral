@@ -47,26 +47,31 @@ import Testing
         #expect(try manager.contentsOfDirectory(atPath: paths.data.path) == ["press-journal.json"])
     }
 
-    @Test("P23: cut off at any byte means damaged")
-    func cutOff() throws {
-        try file.save(Self.state)
-        let whole = try Data(contentsOf: paths.journal)
+    private func damagedAtEveryByte(_ whole: Data) throws {
         for length in 0..<whole.count {
             try whole.prefix(length).write(to: paths.journal)
             #expect(throws: JournalDamaged.self, "length \(length)") { try file.load() }
         }
+        for index in whole.indices {
+            for bit in [UInt8(0x01), 0x20, 0xFF] {
+                var data = whole
+                data[index] ^= bit
+                try data.write(to: paths.journal)
+                #expect(throws: JournalDamaged.self, "byte \(index) bit \(bit)") { try file.load() }
+            }
+        }
     }
 
-    @Test("P23: altered at any byte means damaged", arguments: [UInt8(0x01), 0x20])
-    func altered(bit: UInt8) throws {
+    @Test("P23: cut off or altered at any byte means damaged")
+    func cutOffOrAltered() throws {
         try file.save(Self.state)
-        let whole = try Data(contentsOf: paths.journal)
-        for index in whole.indices {
-            var data = whole
-            data[index] ^= bit
-            try data.write(to: paths.journal)
-            #expect(throws: JournalDamaged.self, "byte \(index)") { try file.load() }
-        }
+        try damagedAtEveryByte(try Data(contentsOf: paths.journal))
+    }
+
+    @Test("P23: an empty journal is damaged the same way at any byte")
+    func emptyCutOffOrAltered() throws {
+        try file.save(JournalState())
+        try damagedAtEveryByte(try Data(contentsOf: paths.journal))
     }
 
     @Test func unreadableIsNotNone() throws {
