@@ -278,7 +278,10 @@ public actor Press {
         intentState.pressed.append(
             PressedMark(lulu: context.token.lulu, fingerprint: snapshot.id.fingerprint))
         guard saveJournal(intentState) else {
-            context.intent = nil
+            // The write may have landed before its flush failed. Keep the intent when the
+            // journal actually holds it, so the abort path removes it instead of leaking it.
+            context.intent =
+                loadJournal()?.intent?.operation == intent.operation ? intent : nil
             return abortReport(&context, .unavailable("the journal intent could not be written"))
         }
 

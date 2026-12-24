@@ -1055,6 +1055,26 @@ private struct Driver {
         #expect(d.standing(w) == .open)
     }
 
+    @Test func notPressedWithLeakedOperationRetiresTheIntent() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.tick(seconds: 1)
+        #expect(d.manualPresses.count == 1)
+        let order = d.manualPresses[0]
+        // The press aborted and its own intent removal failed, so the report still
+        // carries the operation. The book must retire it: succeeding clears the wedge,
+        // failing becomes the listener's storageFailed stop.
+        let fx = d.send(
+            .pressFinished(
+                PressReport(
+                    ticket: order.ticket, result: .notPressed(.changed("invented change")),
+                    operation: "op-leaked", ledgerID: 7)))
+        #expect(fx.contains(.retireIntent(operation: "op-leaked")))
+        #expect(d.standing(w) == .open)
+    }
+
     @Test func journalDamagedBlocksPressUntilLoaded() {
         var d = Driver()
         d.autoPress = .confirmed(savedRuleID: "rule-journal")

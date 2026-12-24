@@ -64,7 +64,7 @@ extension AlertBook {
             }
         switch report.result {
         case .notPressed(let abort):
-            notPressed(index, abort, held.order, now: now)
+            notPressed(index, abort, held.order, report: report, now: now)
         case .menuStuck:
             stop("the scope menu could not be closed")
             retire(report)
@@ -130,8 +130,12 @@ extension AlertBook {
     }
 
     private mutating func notPressed(
-        _ index: Int, _ abort: PressAbort, _ order: PressOrder, now: Instant
+        _ index: Int, _ abort: PressAbort, _ order: PressOrder, report: PressReport, now: Instant
     ) {
+        // A report that still carries its operation could not remove the intent itself
+        // (its save failed). Retiring it here turns that failure into the listener's
+        // storageFailed stop instead of a leaked intent that busies every later press.
+        retire(report)
         // A report for a superseded incarnation changes nothing in the new one.
         guard entries[index].generation == order.ticket.generation else {
             if order.purpose == .closeEnded {

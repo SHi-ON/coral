@@ -115,6 +115,38 @@ import Testing
         func hasExited(pid: Int32) -> Bool { fake.hasExited(pid: pid) }
     }
 
+    private struct HookSaveError: Error {}
+
+    /// Wraps the fake journal so a test can fail one save the way a real write can fail:
+    /// before anything lands, or after the rename landed but the flush threw.
+    private final class HookJournal: Journal, @unchecked Sendable {
+        enum Fault { case failRemovalOnce, failAfterApplyOnce }
+
+        let fake: FakeJournal
+        var fault: Fault?
+
+        init(fake: FakeJournal) { self.fake = fake }
+
+        func load() throws -> JournalState { try fake.load() }
+
+        func save(_ state: JournalState) throws {
+            if fault == .failRemovalOnce, state.intent == nil {
+                fault = nil
+                throw HookSaveError()
+            }
+            if fault == .failAfterApplyOnce {
+                fault = nil
+                try fake.save(state)
+                throw HookSaveError()
+            }
+            try fake.save(state)
+        }
+
+        func stopRecord() throws -> StopRecord? { try fake.stopRecord() }
+        func saveStop(_ record: StopRecord) throws { try fake.saveStop(record) }
+        func removeStop() throws { try fake.removeStop() }
+    }
+
     private final class HookLedger: LedgerStore, @unchecked Sendable {
         let fake: FakeLedgerStore
         var beforePressLock: (() -> Void)?
@@ -744,6 +776,68 @@ import Testing
             #expect(journalIsClean(h))
             #expect(h.changes.contains(.putBack(snapshot.duration, snapshot.id.window)))
         }
+    }
+
+    /// A Press over the harness fakes with the given journal, as the harness builds its own.
+    private func pressWithJournal(_ h: Harness, _ journal: HookJournal) -> Press {
+        let policyFile = h.policyFile
+        let operations = h.operations
+        return Press(
+            windows: h.windows, verifier: h.verifierHook, rules: h.rules, ledger: h.ledger,
+            journal: journal, session: h.session, clock: h.clock, wall: h.clock.wall,
+            policyData: { policyFile.value }, policyHome: "/invented/home",
+            makeOperation: {
+                let next = operations.update { count in
+                    count += 1
+                    return count
+                }
+                return "op-\(next)"
+            },
+            pid: 999)
+    }
+
+    @Test("B2: a failed intent removal keeps the operation, the retire clears it, the next press goes")
+    func failedRemovalRetiresAndNextPressGoes() async throws {
+        let h = Harness()
+        let snapshot = h.ready()
+        let hookJournal = HookJournal(fake: h.journal)
+        hookJournal.fault = .failRemovalOnce
+        let press = pressWithJournal(h, hookJournal)
+        h.ledger.beforePressLock = { [weak h] in h?.session.state.update { $0 = .locked } }
+        let report = await press.press(h.allow(snapshot))
+        #expect(abort(report) == .changed("the screen is locked"))
+        #expect(report.operation == "op-1", "the failed removal keeps the operation on the report")
+        #expect(h.journalState.intent?.operation == "op-1", "the intent leaked into the journal")
+        #expect(h.presses.isEmpty)
+        // The book retires the operation from the report (covered in AlertBookTests); the
+        // retry of that removal succeeds, so the next press is not wedged on the intent.
+        try await press.retireIntent(operation: "op-1")
+        #expect(h.journalState.intent == nil)
+        h.ledger.beforePressLock = nil
+        h.session.state.update { $0 = .usable }
+        h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule()) }
+        // The book re-reads the window after an abort: the scope we set is still showing.
+        let fresh = h.snapshot(number: 1, scope: .remoteEndpoint)
+        let retry = await press.press(h.allow(fresh))
+        #expect(retry.result == .confirmed(savedRuleID: "saved-1"))
+        #expect(h.presses.count == 1)
+    }
+
+    @Test("B2: an intent that persisted despite a flush error is removed on abort")
+    func persistedIntentRemovedOnAbort() async {
+        let h = Harness()
+        let snapshot = h.ready()
+        let hookJournal = HookJournal(fake: h.journal)
+        hookJournal.fault = .failAfterApplyOnce
+        let press = pressWithJournal(h, hookJournal)
+        let report = await press.press(h.allow(snapshot))
+        guard case .unavailable = abort(report) else {
+            Issue.record("expected unavailable, got \(String(describing: abort(report)))")
+            return
+        }
+        #expect(report.operation == nil, "the abort path removed the persisted intent")
+        #expect(h.presses.isEmpty)
+        #expect(journalIsClean(h))
     }
 
     @Test("B1: a policy edited at the transaction hook stops the press at the final guard")
