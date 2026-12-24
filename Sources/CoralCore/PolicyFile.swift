@@ -312,6 +312,9 @@ private func portRange(_ text: String) -> ClosedRange<UInt16>? {
 /// nil for a host that is no name, address, range, `*` or `*.name`.
 private func hostPattern(_ host: String) -> HostPattern? {
     if host == "*" { return .any }
+    // Checked before any case folding, as in Names.validName: a non-ASCII host is refused rather
+    // than folded onto an ASCII one.
+    guard host.utf8.allSatisfy({ $0 < 128 }) else { return nil }
     if host.isEmpty || host.contains(where: \.isWhitespace) { return nil }
     if host.contains("/") { return rangeOf(host) }
     var name = normalizedHost(host)

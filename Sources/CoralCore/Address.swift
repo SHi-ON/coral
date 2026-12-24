@@ -66,9 +66,12 @@ public struct IPAddress: Hashable, Sendable, CustomStringConvertible {
 }
 
 /// The form in which two host texts are compared: ASCII lowercase without one trailing dot, or the
-/// canonical address text. The caller trims surrounding space.
+/// canonical address text. The caller trims surrounding space. Text with a non-ASCII byte is left
+/// as it is: Unicode lowercasing folds some other letters onto ASCII ones (the Kelvin sign onto
+/// `k`), which must never widen a host into an ASCII one.
 public func normalizedHost(_ text: String) -> String {
     if let address = IPAddress(text) { return address.description }
+    guard text.utf8.allSatisfy({ $0 < 128 }) else { return text }
     var host = text.lowercased()
     if host.hasSuffix(".") { host.removeLast() }
     return host

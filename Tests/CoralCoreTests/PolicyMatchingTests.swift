@@ -408,6 +408,14 @@ private func fixturePolicy(_ name: String, undecided: String? = nil) throws -> P
         )
     }
 
+    @Test func aKelvinSignHostDoesNotAllowTheAsciiHost() throws {
+        let kelvin = "\u{212A}elvin.example"
+        #expect(normalizedHost(kelvin) == kelvin)
+        #expect(normalizedHost(kelvin) != "kelvin.example")
+        #expect(throws: (any Error).self) { try policy(allow("hosts = [\"\(kelvin)\"]")) }
+        #expect(throws: (any Error).self) { try policy(allow("hosts = [\"*.\(kelvin)\"]")) }
+    }
+
     @Test func anEmptyKeyOwnerAllowMatchesNoProgramByPathAlone() throws {
         let replaced = developer("/opt/unknown/tool")
         let allow = OwnerChoice(
