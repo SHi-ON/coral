@@ -144,7 +144,17 @@ private final class GatedLookup: Sendable {
         for call in running + queued { #expect(await call.value == .timedOut) }
 
         gate.release()
-        #expect(await resolver.addresses(of: "final.example", within: .seconds(2)) == .addresses([target]))
+        // The expired queued jobs still hold their pending places until a
+        // worker takes each one, so this first submission can still be
+        // refused at once. A refused attempt never starts a lookup, so
+        // submit again until one is accepted; the workers drain the
+        // expired jobs without any clock advance.
+        var final = LookupOutcome.timedOut
+        while final == .timedOut {
+            final = await resolver.addresses(of: "final.example", within: .seconds(2))
+            if final == .timedOut { await Task.yield() }
+        }
+        #expect(final == .addresses([target]))
         #expect(gate.startedNames.count == 9)
         #expect(!gate.startedNames.contains("extra.example"))
         #expect(!gate.startedNames.contains { $0.hasPrefix("wait") })

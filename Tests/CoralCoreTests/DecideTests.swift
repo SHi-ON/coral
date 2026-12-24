@@ -290,6 +290,56 @@ import Testing
         }
     }
 
+    @Test("The shipped example policy loads and decides its one allow and one block")
+    func shippedExamplePolicy() throws {
+        let example =
+            URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appending(path: "policy/example.toml")
+        let policy = try Policy(data: Data(contentsOf: example), home: "/Users/ada")
+        #expect(policy.allow.count == 1 && policy.block.count == 1)
+
+        let exampleProgram = Self.developer(
+            path: "/Applications/ExampleApp.app",
+            authority: "Developer ID Application: ExampleApp (EXMPL12345)")
+        let allowed = Decide.decide(
+            Self.input(program: exampleProgram, host: "files.example.com", port: 443),
+            in: Self.context(policy))
+        guard case .decided(let allow) = allowed else {
+            Issue.record("the example allow was not decided at once: \(allowed)")
+            return
+        }
+        #expect(allow.verdict == .allow && allow.source == .policy)
+        #expect(allow.reason == "ExampleApp may reach its files host")
+
+        for host in ["metrics.example.com", "telemetry.example.com"] {
+            let blocked = Decide.decide(
+                Self.input(program: Self.unsigned(), host: host), in: Self.context(policy))
+            guard case .decided(let block) = blocked else {
+                Issue.record("the example block for \(host) was not decided at once: \(blocked)")
+                continue
+            }
+            #expect(block.verdict == .block && block.source == .policy)
+            #expect(block.reason == "telemetry")
+        }
+
+        // require_signer = true: the same path signed by someone else, and
+        // the right signer on another port, are not the example allow.
+        let impostor = Self.developer(
+            path: "/Applications/ExampleApp.app",
+            authority: "Developer ID Application: ExampleApp (OTH3R12345)")
+        for (program, port) in [(impostor, UInt16(443)), (exampleProgram, UInt16(8443))] {
+            let answer = Decide.decide(
+                Self.input(program: program, host: "files.example.com", port: port),
+                in: Self.context(policy))
+            if case .decided(let decision) = answer, decision.verdict == .allow {
+                Issue.record("a near miss of the example allow was allowed: \(answer)")
+            }
+        }
+    }
+
     @Test("C7.17 blocking scores block under every protective question and setting")
     func highAlwaysBlocks() throws {
         let cases: [(Program, String)] = [
