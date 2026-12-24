@@ -952,3 +952,958 @@ private struct Driver {
         d.reportManualPress(.confirmed(savedRuleID: "rule-a"))
         #expect(d.presses.filter { $0.snapshot.id == oldSnapshot.id }.isEmpty)
         #expect(d.manualPresses.count == 1)
+        #expect(d.manualPresses[0].snapshot.id == newSnapshot.id)
+    }
+
+    @Test func replacementByCollapsedNameEndsOldAlert() {
+        var d = Driver()
+        d.detailsResult = .held(.pointerMoved)
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.collapsed[w] = (name: "tool", endpoint: "example.com")
+        d.tick(seconds: 1)
+        d.collapsed[w] = (name: "other", endpoint: "example.com")
+        d.tick(seconds: 1)
+        #expect(d.summary(w)?.name == "other")
+        #expect(d.records(for: w).map(\.outcome) == [.closedBeforeAnswered])
+        #expect(d.presses.isEmpty)
+    }
+
+    @Test func luluRestartEndsOldAlertsAndStartsNew() {
+        var d = Driver()
+        d.start()
+        let old1 = token(1)
+        let old2 = token(2)
+        d.addWindow(old1, snapshot: makeSnapshot(old1, pid: 8601, stamp: "10:14:01"))
+        d.addWindow(old2, snapshot: makeSnapshot(old2, pid: 8602, stamp: "10:14:02"))
+        d.tick(seconds: 1)
+        #expect(d.manualPresses.count == 1)
+        let fresh = token(3, lulu: lulu2)
+        let freshSnapshot = makeSnapshot(fresh, pid: 8603, stamp: "10:14:03")
+        d.currentLulu = lulu2
+        d.windows = [fresh]
+        d.snapshots = [fresh: freshSnapshot]
+        d.collapsed = [:]
+        d.readMode = [:]
+        d.tick(seconds: 1)
+        #expect(d.allEffects.contains(.reportLuLuRestart))
+        #expect(d.summary(old2) == nil)
+        #expect(d.summary(fresh)?.id == freshSnapshot.id)
+        #expect(d.records.filter { $0.alert.window == old2 }.map(\.outcome) == [.closedBeforeAnswered])
+        #expect(d.manualPresses.count == 1)
+        #expect(d.manualPresses[0].snapshot.id.window == old1)
+        d.reportManualPress(.confirmed(savedRuleID: "rule-old1"))
+        #expect(d.summary(old1) == nil)
+        #expect(d.manualPresses.count == 1)
+        #expect(d.manualPresses[0].snapshot.id.window == fresh)
+    }
+
+    @Test func goneInvalidShortcutAndPartialListRestartsTimer() {
+        var d = Driver()
+        d.start()
+        let holder = token(1)
+        let w = token(2)
+        d.addWindow(holder, snapshot: makeSnapshot(holder, pid: 8701, stamp: "10:15:00"))
+        d.addWindow(w, snapshot: makeSnapshot(w, pid: 8702, stamp: "10:15:01"))
+        d.tick(seconds: 1)
+        #expect(d.manualPresses.count == 1)
+        d.windows.removeAll { $0 == w }
+        d.listOverride = .success(d.currentList())
+        d.readMode[w] = .invalid
+        d.tick(seconds: 1)
+        #expect(d.summary(w) == nil)
+        #expect(d.records(for: w).map(\.outcome) == [.closedBeforeAnswered])
+
+        var e = Driver()
+        e.start()
+        e.addWindow(holder, snapshot: makeSnapshot(holder, pid: 8701, stamp: "10:15:00"))
+        e.addWindow(w, snapshot: makeSnapshot(w, pid: 8702, stamp: "10:15:01"))
+        e.tick(seconds: 1)
+        e.windows.removeAll { $0 == w }
+        e.readMode[w] = .reading(.unreadable(w, "invented unreadable"))
+        for _ in 0..<3 { e.tick(seconds: 1) }
+        #expect(e.summary(w) != nil)
+        e.listOverride = .success(e.currentList(complete: false))
+        e.tick(seconds: 1)
+        e.listOverride = .success(e.currentList())
+        for _ in 0..<4 { e.tick(seconds: 1) }
+        #expect(e.summary(w) != nil)
+        e.tick(seconds: 1)
+        #expect(e.summary(w) != nil)
+        e.tick(seconds: 1)
+        #expect(e.summary(w) == nil)
+    }
+
+    @Test func storageFailureStopsOnceAndBlocksPress() {
+        var d = Driver()
+        d.start()
+        let a = token(1)
+        let w = token(2)
+        d.addWindow(a, snapshot: makeSnapshot(a, pid: 8801, stamp: "10:16:00"))
+        d.addWindow(w, snapshot: makeSnapshot(w, pid: 8802, stamp: "10:16:01"))
+        d.tick(seconds: 1)
+        #expect(d.manualPresses.count == 1)
+        let fx = d.send(.storageFailed("invented disk full"))
+        #expect(fx.contains { if case .stop = $0 { true } else { false } })
+        #expect(d.book.stopReason != nil)
+        d.queue = []
+        let fx2 = d.send(.storageFailed("invented disk full"))
+        #expect(!fx2.contains { if case .stop = $0 { true } else { false } })
+        d.reportManualPress(.confirmed(savedRuleID: "rule-a"))
+        #expect(d.presses.filter { $0.snapshot.id.window == w }.isEmpty)
+        #expect(d.standing(w) == .open)
+    }
+
+    @Test func journalDamagedBlocksPressUntilLoaded() {
+        var d = Driver()
+        d.autoPress = .confirmed(savedRuleID: "rule-journal")
+        d.send(.journalDamaged("invented torn file"))
+        d.send(.session(.usable))
+        d.send(.switchChanged(on: true))
+        d.send(.policyChanged(PolicyStatus(fingerprint: "pol1")))
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.tick(seconds: 1)
+        #expect(d.summary(w) != nil)
+        #expect(d.presses.isEmpty)
+        #expect(d.standing(w) == .open)
+        d.send(.journalLoaded(JournalState()))
+        d.tick(seconds: 1)
+        #expect(d.records(for: w).map(\.outcome) == [.pressed(.allow)])
+    }
+
+    @Test func unclearTwinsNeitherPressedAndMarksForgottenWhenGone() {
+        let probe = makeSnapshot(token(1), pid: 8901, stamp: "10:17:01")
+        let mark = PressedMark(lulu: lulu1, fingerprint: probe.id.fingerprint)
+        var d = Driver()
+        d.start(journal: JournalState(intent: nil, watches: [], pressed: [mark]))
+        let w1 = token(1)
+        let w2 = token(2)
+        d.addWindow(w1, snapshot: probe)
+        d.addWindow(w2, snapshot: makeSnapshot(w2, pid: 8901, stamp: "10:17:01"))
+        d.tick(seconds: 1)
+        #expect(d.standing(w1) == .left(.unclearTwin))
+        #expect(d.standing(w2) == .left(.unclearTwin))
+        #expect(d.presses.isEmpty)
+        #expect(d.book.oldMarks.count == 1)
+        d.windows.removeAll { $0 == w1 }
+        d.readMode[w1] = .reading(.unreadable(w1, "invented unreadable"))
+        for _ in 0..<6 { d.tick(seconds: 1) }
+        #expect(d.summary(w1) == nil)
+        #expect(d.book.oldMarks.count == 1)
+        #expect(d.standing(w2) == .left(.unclearTwin))
+        d.windows.removeAll { $0 == w2 }
+        d.readMode[w2] = .reading(.unreadable(w2, "invented unreadable"))
+        for _ in 0..<6 { d.tick(seconds: 1) }
+        #expect(d.book.oldMarks.isEmpty)
+        let forgets = d.allEffects.filter {
+            if case .forgetPressed(let m) = $0 { return m == mark }
+            return false
+        }
+        #expect(forgets.count == 1)
+    }
+
+    @Test func identicalTwinsShareJudgeAndPressSeparately() {
+        var d = Driver()
+        d.wantJudge = true
+        d.autoPress = .confirmed(savedRuleID: "rule-twin")
+        d.start()
+        let w1 = token(1)
+        let w2 = token(2)
+        d.addWindow(w1, snapshot: makeSnapshot(w1, pid: 8951, stamp: "10:18:01"))
+        d.addWindow(w2, snapshot: makeSnapshot(w2, pid: 8951, stamp: "10:18:01"))
+        d.tick(seconds: 1)
+        #expect(d.allEffects.judgeTickets.count == 1)
+        #expect(d.records.filter { $0.outcome == .pressed(.allow) }.count == 2)
+        #expect(Set(d.presses.map(\.snapshot.id.window)) == [w1, w2])
+    }
+
+    @Test func processIdentityChangeIsLeftForGood() {
+        var d = Driver()
+        d.autoPress = .confirmed(savedRuleID: "rule-id")
+        d.start()
+        let w = token(1)
+        let snapshot = makeSnapshot(w)
+        d.addWindow(w, snapshot: snapshot)
+        d.holdJudges = true
+        d.wantJudge = true
+        d.tick(seconds: 1)
+        #expect(d.pendingJudges.count == 1)
+        let other = ProcessIdentity(pid: 4242, startSeconds: 999, startMicroseconds: 0)
+        d.verifyScript = [.unverified("invented other process", process: other)]
+        d.send(.ownerDecisionsChanged(revision: 3))
+        d.tick(seconds: 1)
+        #expect(d.standing(w) == .left(.processChanged))
+        #expect(d.records(for: w).map(\.outcome) == [.left(.processChanged)])
+        #expect(d.presses.isEmpty)
+        d.send(.policyChanged(PolicyStatus(fingerprint: "pol9")))
+        d.send(.switchChanged(on: false))
+        d.send(.switchChanged(on: true))
+        d.tick(seconds: 1)
+        #expect(d.standing(w) == .left(.processChanged))
+        #expect(d.records(for: w).count == 1)
+
+        var e = Driver()
+        e.start()
+        e.addWindow(w, snapshot: snapshot)
+        e.verifyScript = [
+            .startedAfterAlert(ProcessIdentity(pid: 4242, startSeconds: 500, startMicroseconds: 0))
+        ]
+        e.tick(seconds: 1)
+        #expect(e.standing(w) == .left(.processChanged))
+        #expect(e.presses.isEmpty)
+    }
+
+    @Test func changedIdentityLeftIsClosedWhenProgramEnds() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.verifyScript = [
+            .startedAfterAlert(ProcessIdentity(pid: 4242, startSeconds: 500, startMicroseconds: 0))
+        ]
+        d.tick(seconds: 1)
+        #expect(d.standing(w) == .left(.processChanged))
+        d.exited.insert(4242)
+        d.tick(seconds: 1)
+        d.tick(seconds: 75)
+        #expect(d.manualPresses.count == 1)
+        #expect(d.manualPresses[0].purpose == .closeEnded)
+        d.reportManualPress(.closed)
+        #expect(d.records(for: w).map(\.outcome) == [.left(.processChanged), .closedEnded])
+    }
+
+    @Test func unknownEndpointIsLeftWithoutVerification() {
+        var d = Driver()
+        d.start(switchOn: false)
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w, host: "unknown"))
+        d.tick(seconds: 1)
+        #expect(d.standing(w) == .left(.noEndpoint))
+        #expect(d.records(for: w).map(\.outcome) == [.left(.noEndpoint)])
+        #expect(d.allEffects.verifyTickets.isEmpty)
+        #expect(d.allEffects.judgeTickets.isEmpty)
+        #expect(d.presses.isEmpty)
+    }
+
+    @Test func policyProblemNotifiesOncePerOutage() {
+        var d = Driver()
+        d.start()
+        d.send(.policyChanged(PolicyStatus(fingerprint: "pol1", problem: "bad one")))
+        d.send(.policyChanged(PolicyStatus(fingerprint: "pol1", problem: "bad two")))
+        d.send(.policyChanged(PolicyStatus(fingerprint: "pol1")))
+        d.send(.policyChanged(PolicyStatus(fingerprint: "pol1", problem: "bad three")))
+        let notices = d.allEffects.filter { if case .notify(.policyRefused) = $0 { true } else { false } }
+        #expect(notices.count == 2)
+        #expect(d.book.policy.problem == "bad three")
+    }
+
+    @Test func permissionLostNotifiesOnceAndRecovers() {
+        var d = Driver()
+        d.autoPress = .confirmed(savedRuleID: "rule-perm")
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.listScript = [.failure(.noPermission), .failure(.noPermission)]
+        d.tick(seconds: 1)
+        d.tick(seconds: 1)
+        let lost = d.allEffects.filter { $0 == .notify(.permissionLost) }
+        #expect(lost.count == 1)
+        #expect(d.summary(w) == nil)
+        #expect(d.presses.isEmpty)
+        d.tick(seconds: 1)
+        #expect(d.records(for: w).map(\.outcome) == [.pressed(.allow)])
+    }
+
+    @Test func pressHeldKeepsDecisionChangedDecidesAgain() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.tick(seconds: 1)
+        #expect(d.manualPresses.count == 1)
+        let decidesBefore = d.allEffects.decideTickets.count
+        d.reportManualPress(.notPressed(.held(.pointerMoved)))
+        #expect(d.manualPresses.isEmpty)
+        #expect(d.allEffects.decideTickets.count == decidesBefore)
+        d.tick(seconds: 1)
+        #expect(d.manualPresses.count == 1)
+        #expect(d.allEffects.decideTickets.count == decidesBefore)
+        d.reportManualPress(.notPressed(.changed("invented scope change")))
+        #expect(d.manualPresses.isEmpty)
+        d.tick(seconds: 1)
+        #expect(d.allEffects.decideTickets.count == decidesBefore + 1)
+        #expect(d.manualPresses.count == 1)
+        d.reportManualPress(.confirmed(savedRuleID: "rule-held"))
+        #expect(d.records(for: w).filter { $0.outcome == .pressed(.allow) }.count == 1)
+    }
+
+    @Test func pressOwnerRuleLeavesAndEndedRefusalNeverRetries() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.tick(seconds: 1)
+        d.reportManualPress(.notPressed(.ownerRule("your permanent block")))
+        #expect(d.standing(w) == .left(.ownerRule("your permanent block")))
+        #expect(d.records(for: w).map(\.outcome) == [.left(.ownerRule("your permanent block"))])
+        d.tick(seconds: 5)
+        #expect(d.presses.count == 1)
+
+        var e = Driver()
+        e.start()
+        let v = token(2)
+        e.addWindow(v, snapshot: makeSnapshot(v, pid: 4243, stamp: "10:19:01"))
+        e.exited.insert(4243)
+        e.tick(seconds: 1)
+        e.tick(seconds: 1)
+        e.tick(seconds: 75)
+        #expect(e.manualPresses.count == 1)
+        #expect(e.manualPresses[0].purpose == .closeEnded)
+        e.reportManualPress(.notPressed(.refused("invented disabled control")))
+        e.tick(seconds: 30)
+        #expect(e.presses.count == 1)
+    }
+
+    @Test func pressMenuStuckStopsWithoutRecord() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.tick(seconds: 1)
+        d.reportManualPress(.menuStuck)
+        #expect(d.book.stopReason != nil)
+        #expect(d.records(for: w).isEmpty)
+        #expect(d.standing(w) == .open)
+        #expect(d.book.slot == nil)
+        let fx = d.send(.stopChanged(reason: nil))
+        _ = fx
+        d.queue = []
+        d.tick(seconds: 1)
+        #expect(d.manualPresses.count == 1)
+    }
+
+    @Test func closeUnprovenRecordsWatchAndRuleAppearedStops() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.exited.insert(4242)
+        d.tick(seconds: 1)
+        d.tick(seconds: 1)
+        d.tick(seconds: 75)
+        #expect(d.manualPresses.count == 1)
+        let watch = Watch(
+            operation: "watch-1", path: "/opt/invented/tool", ruleIDsBefore: ["r0"],
+            until: Date(timeIntervalSince1970: 86_400))
+        d.reportManualPress(.closeUnproven(watch))
+        #expect(d.book.stopReason == nil)
+        #expect(d.records(for: w).map(\.outcome) == [.unconfirmed("the close is not proven")])
+        #expect(d.standing(w) == .pressed)
+        #expect(d.allEffects.contains(.addWatch(watch)))
+        d.watchResult = .clear
+        d.tick(seconds: 5)
+        #expect(d.allEffects.contains(.checkWatch(watch)))
+        d.watchResult = .ruleAppeared("invented new block")
+        d.tick(seconds: 5)
+        #expect(d.book.stopReason != nil)
+        #expect(d.allEffects.contains(.endWatch(operation: "watch-1")))
+    }
+
+    @Test func pressQueueTieByNumberThenOldestDecisionFirst() {
+        var d = Driver()
+        d.start()
+        let holder = token(1)
+        let low = token(2)
+        let high = token(3)
+        d.addWindow(holder, snapshot: makeSnapshot(holder, pid: 9001, stamp: "10:20:00"))
+        d.addWindow(low, snapshot: makeSnapshot(low, pid: 9002, stamp: "10:20:01"))
+        d.addWindow(high, snapshot: makeSnapshot(high, pid: 9003, stamp: "10:20:02"))
+        d.tick(seconds: 1)
+        #expect(d.manualPresses.count == 1)
+        let firstWindow = d.manualPresses[0].snapshot.id.window
+        let remaining = [holder, low, high].filter { $0 != firstWindow }
+        d.reportManualPress(.confirmed(savedRuleID: "rule-first"))
+        #expect(d.manualPresses.count == 1)
+        #expect(d.manualPresses[0].snapshot.id.window == remaining.min { $0.number < $1.number })
+        d.reportManualPress(.confirmed(savedRuleID: "rule-second"))
+        #expect(d.manualPresses[0].snapshot.id.window == remaining.max { $0.number < $1.number })
+
+        var e = Driver()
+        e.start()
+        e.addWindow(holder, snapshot: makeSnapshot(holder, pid: 9001, stamp: "10:20:00"))
+        e.tick(seconds: 1)
+        #expect(e.manualPresses.count == 1)
+        e.holdDecides = true
+        e.addWindow(low, snapshot: makeSnapshot(low, pid: 9002, stamp: "10:20:01"))
+        e.addWindow(high, snapshot: makeSnapshot(high, pid: 9003, stamp: "10:20:02"))
+        e.tick(seconds: 1)
+        let lowTicket = e.pendingDecides.first { $0.0.alert.window == low }?.0
+        let highTicket = e.pendingDecides.first { $0.0.alert.window == high }?.0
+        #expect(lowTicket != nil)
+        #expect(highTicket != nil)
+        _ = e.send(.decided(highTicket!, .decided(e.defaultDecision)))
+        e.moveClock(seconds: 5)
+        _ = e.send(.decided(lowTicket!, .decided(e.defaultDecision)))
+        e.reportManualPress(.confirmed(savedRuleID: "rule-holder"))
+        #expect(e.manualPresses.count == 1)
+        #expect(e.manualPresses[0].snapshot.id.window == high)
+    }
+
+    @Test func judgeQueueByAgeThenNumberWhileLocked() {
+        var d = Driver()
+        d.start()
+        let low = token(1)
+        let high = token(2)
+        d.addWindow(low, snapshot: makeSnapshot(low, pid: 9101, host: "low.example", stamp: "10:21:01"))
+        d.addWindow(high, snapshot: makeSnapshot(high, pid: 9102, host: "high.example", stamp: "10:21:02"))
+        d.holdDecides = true
+        d.tick(seconds: 1)
+        let lowTicket = d.pendingDecides.first { $0.0.alert.window == low }?.0
+        let highTicket = d.pendingDecides.first { $0.0.alert.window == high }?.0
+        #expect(lowTicket != nil)
+        #expect(highTicket != nil)
+        _ = d.send(.session(.locked))
+        d.queue = []
+        let queryHigh = JudgeQuery(
+            program: "tool", path: "/opt/invented/tool", signer: .unsigned, host: "high.example", port: 443,
+            statement: "s", about: "")
+        let queryLow = JudgeQuery(
+            program: "tool", path: "/opt/invented/tool", signer: .unsigned, host: "low.example", port: 443,
+            statement: "s", about: "")
+        _ = d.send(.decided(highTicket!, .needsJudge([queryHigh])))
+        d.moveClock(seconds: 10)
+        _ = d.send(.decided(lowTicket!, .needsJudge([queryLow])))
+        let unlockFx = d.send(.session(.usable))
+        #expect(unlockFx.judgeTickets.map(\.alert.window) == [high, low])
+    }
+
+    @Test func sameEventsReplayedGiveSameEffects() {
+        func run() -> (effects: [Effect], alerts: [AlertSummary]) {
+            var d = Driver()
+            d.wantJudge = true
+            d.autoPress = .confirmed(savedRuleID: "rule-replay")
+            d.start()
+            let w = token(1)
+            d.addWindow(w, snapshot: makeSnapshot(w))
+            d.tick(seconds: 1)
+            d.tick(seconds: 3)
+            return (d.allEffects, d.book.alerts)
+        }
+        let first = run()
+        let second = run()
+        #expect(second.effects == first.effects)
+        #expect(second.alerts == first.alerts)
+    }
+}
+
+private struct SimRng {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return state >> 33
+    }
+
+    mutating func below(_ limit: Int) -> Int { Int(next() % UInt64(limit)) }
+
+    mutating func chance(_ percent: Int) -> Bool { below(100) < percent }
+}
+
+private struct SimWindow {
+    var token: WindowToken
+    var snapshot: AlertSnapshot
+    var collapsed = false
+    var present = true
+    var pid: Int32
+}
+
+private enum Pending {
+    case list
+    case read(WindowToken)
+    case openDetails(Ticket)
+    case checkProcess(Ticket, Int32)
+    case verify(Ticket, VerificationRequest)
+    case decide(Ticket, DecisionInput)
+    case lookUp(Ticket, NameQuery)
+    case judge(Ticket, [JudgeQuery])
+    case press(PressOrder)
+    case watch(Watch)
+}
+
+private struct RandomRun {
+    var book = AlertBook()
+    var now = Instant(.seconds(0))
+    var rng: SimRng
+    var windows: [SimWindow]
+    var exited: Set<Int32> = []
+    var pending: [Pending] = []
+    var outstandingPresses: [Ticket] = []
+    var performedIDs: Set<AlertID> = []
+    var recordsHistory: [AlertRecord] = []
+    var session: SessionStatus = .locked
+    var switchOn = false
+    var stopped = false
+    var permitted = false
+    var journalReady = false
+    var policyFingerprint = "pol-sim"
+    var policyProblem = false
+    var ownerRevision: Int64 = 0
+    var pressCounter = 0
+    var watchCounter = 0
+    var stampCounter = 0
+    var quiet = false
+
+    init(seed: UInt64) {
+        rng = SimRng(state: seed &* 2_654_435_761 + 97)
+        let hosts = ["example.com", "plain.example", "198.51.100.7", "example.com", "unknown"]
+        windows = (0..<5).map { i in
+            let token = token(UInt64(i + 1))
+            let pid = Int32(9500 + i)
+            var window = SimWindow(
+                token: token, snapshot: makeSnapshot(token, pid: pid, host: hosts[i], stamp: "10:30:0\(i)"),
+                collapsed: i == 2, present: true, pid: pid)
+            window.collapsed = i == 2
+            return window
+        }
+    }
+
+    var ticks: UInt64 {
+        UInt64(now.sinceStart.components.seconds) * 1_000_000_000
+            + UInt64(now.sinceStart.components.attoseconds) / 1_000_000_000
+    }
+
+    mutating func handle(_ event: Event) -> [Effect] {
+        let before = Set(book.alerts.map(\.id))
+        let gateSession = session
+        let gateSwitch = switchOn
+        let gateStopped = stopped
+        let gatePermitted = permitted
+        let gateJournal = journalReady
+        let effects = book.handle(event, now: now)
+        var sawStop = false
+        for effect in effects {
+            switch effect {
+            case .press(let order):
+                outstandingPresses.append(order.ticket)
+                #expect(outstandingPresses.count <= 1)
+                #expect(!performedIDs.contains(order.ticket.alert))
+                #expect(gateSession == .usable && gateSwitch && !gateStopped && gatePermitted && gateJournal)
+                pending.append(.press(order))
+            case .openDetails(let ticket, _):
+                #expect(gateSession == .usable && gateSwitch && !gateStopped && gatePermitted && gateJournal)
+                pending.append(.openDetails(ticket))
+            case .listWindows:
+                pending.append(.list)
+            case .readWindow(let window):
+                pending.append(.read(window))
+            case .checkProcess(let ticket, let pid):
+                pending.append(.checkProcess(ticket, pid))
+            case .verify(let ticket, let request):
+                pending.append(.verify(ticket, request))
+            case .decide(let ticket, let input):
+                pending.append(.decide(ticket, input))
+            case .lookUp(let ticket, let query):
+                pending.append(.lookUp(ticket, query))
+            case .judge(let ticket, let queries):
+                pending.append(.judge(ticket, queries))
+            case .record(let record):
+                recordsHistory.append(record)
+            case .stop:
+                sawStop = true
+            case .checkWatch(let watch):
+                pending.append(.watch(watch))
+            default:
+                break
+            }
+        }
+        if sawStop { stopped = true }
+        let after = book.alerts
+        let afterIDs = Set(after.map(\.id))
+        for pair in before where !afterIDs.contains(pair) {
+            let completed =
+                pair.fingerprint.isEmpty
+                && after.contains { $0.id.window == pair.window && !$0.id.fingerprint.isEmpty }
+            if !completed {
+                #expect(
+                    recordsHistory.contains { $0.alert == pair },
+                    "alert \(pair) disappeared without a final record")
+            }
+        }
+        #expect(book.alerts.count <= windows.count + 2)
+        return effects
+    }
+
+    mutating func sendSession(_ status: SessionStatus) {
+        session = status
+        _ = handle(.session(status))
+    }
+
+    mutating func sendSwitch(_ on: Bool) {
+        switchOn = on
+        _ = handle(.switchChanged(on: on))
+    }
+
+    mutating func sendPolicy() {
+        _ = handle(
+            .policyChanged(
+                PolicyStatus(fingerprint: policyFingerprint, problem: policyProblem ? "sim bad policy" : nil))
+        )
+    }
+
+    mutating func sendOwner() {
+        ownerRevision += 1
+        _ = handle(.ownerDecisionsChanged(revision: ownerRevision))
+    }
+
+    mutating func sendStopClear() {
+        stopped = false
+        _ = handle(.stopChanged(reason: nil))
+    }
+
+    mutating func randomExternal() {
+        switch rng.below(100) {
+        case 0..<4:
+            sendSession(session == .usable ? .locked : .usable)
+        case 4..<7:
+            sendSwitch(!switchOn)
+        case 7..<10:
+            policyProblem.toggle()
+            sendPolicy()
+        case 10..<13:
+            sendOwner()
+        case 13..<16:
+            if stopped { sendStopClear() }
+        case 16..<25:
+            windowOperation()
+        case 25..<28:
+            if !windows.isEmpty {
+                let pid = windows[rng.below(windows.count)].pid
+                if exited.contains(pid) { exited.remove(pid) } else { exited.insert(pid) }
+            }
+        case 28:
+            _ = handle(.storageFailed("sim disk"))
+        default:
+            break
+        }
+    }
+
+    mutating func windowOperation() {
+        guard !windows.isEmpty else { return }
+        let index = rng.below(windows.count)
+        switch rng.below(4) {
+        case 0:
+            windows[index].present.toggle()
+        case 1:
+            stampCounter += 1
+            let old = windows[index].snapshot
+            windows[index].snapshot = makeSnapshot(
+                windows[index].token, pid: windows[index].pid, host: old.endpoint.shown,
+                stamp: "11:\(stampCounter)")
+        case 2:
+            windows[index].collapsed.toggle()
+        default:
+            windows[index].present = true
+        }
+    }
+
+    mutating func deliverSome(maxCount: Int) {
+        guard !pending.isEmpty, maxCount > 0 else { return }
+        var indices = Array(0..<pending.count)
+        for i in indices.indices {
+            let j = rng.below(indices.count)
+            indices.swapAt(i, j)
+        }
+        let chosen = indices.prefix(min(maxCount, indices.count))
+        let chosenSet = Set(chosen)
+        let batch = chosen.map { pending[$0] }
+        pending = pending.enumerated().filter { !chosenSet.contains($0.offset) }.map(\.element)
+        for item in batch { answer(item) }
+    }
+
+    mutating func drainAll() {
+        var rounds = 0
+        while !pending.isEmpty && rounds < 60 {
+            let batch = pending
+            pending = []
+            for item in batch { answer(item) }
+            rounds += 1
+        }
+        #expect(pending.isEmpty)
+    }
+
+    func isFailed(_ outcome: JudgeOutcome) -> Bool {
+        if case .failed = outcome { return true }
+        return false
+    }
+
+    func isScores(_ outcome: JudgeOutcome) -> Bool {
+        if case .scores = outcome { return true }
+        return false
+    }
+
+    mutating func randomDecision() -> Decision {
+        let roll = rng.below(100)
+        if roll < 45 {
+            return Decision(verdict: .allow, source: .policy, reason: "sim allow")
+        }
+        if roll < 70 {
+            return Decision(verdict: .block, source: .policy, reason: "sim block")
+        }
+        return Decision(verdict: .leave, source: .judge, reason: "sim unsure")
+    }
+
+    mutating func decideAnswer(_ input: DecisionInput) -> DecisionAnswer {
+        if let judged = input.judged {
+            if judged.contains(where: isFailed) {
+                if quiet { return .retry(.judgeFailed("sim gateway")) }
+                return rng.chance(75)
+                    ? .retry(.judgeFailed("sim gateway"))
+                    : .decided(Decision(verdict: .leave, source: .judge, reason: "sim unsure"))
+            }
+            if quiet {
+                return .decided(Decision(verdict: .allow, source: .policy, reason: "sim quiet"))
+            }
+            if judged.contains(where: isScores) { return .decided(randomDecision()) }
+            return .retry(.dropped("sim dropped"))
+        }
+        if quiet {
+            return .decided(Decision(verdict: .allow, source: .policy, reason: "sim quiet"))
+        }
+        if input.names == nil, let address = input.snapshot.endpoint.address, rng.chance(20) {
+            return .needsNames(NameQuery(address: IPAddress(address)!, candidates: []))
+        }
+        if rng.chance(40) {
+            let snapshot = input.snapshot
+            return .needsJudge([
+                JudgeQuery(
+                    program: input.program.name, path: input.program.path, signer: input.program.signer,
+                    host: snapshot.endpoint.shown, port: snapshot.endpoint.port, statement: "s", about: "")
+            ])
+        }
+        return .decided(randomDecision())
+    }
+
+    mutating func randomPressResult(_ order: PressOrder) -> PressResult {
+        switch order.purpose {
+        case .closeEnded:
+            let roll = rng.below(100)
+            if roll < 70 { return .closed }
+            if roll < 85 {
+                watchCounter += 1
+                return .closeUnproven(
+                    Watch(
+                        operation: "sim-watch-\(watchCounter)", path: order.snapshot.path, ruleIDsBefore: [],
+                        until: Date(timeIntervalSince1970: 86_400)))
+            }
+            if roll < 95 { return .notPressed(.held(.pointerMoved)) }
+            return .notPressed(.refused("sim control"))
+        case .answer:
+            let roll = rng.below(100)
+            if roll < 62 { return .confirmed(savedRuleID: "sim-rule") }
+            if roll < 72 { return .notPressed(.held(.pointerMoved)) }
+            if roll < 78 { return .notPressed(.busy) }
+            if roll < 84 { return .notPressed(.changed("sim changed")) }
+            if roll < 88 { return .notPressed(.unavailable("sim")) }
+            if roll < 91 { return .notPressed(.ownerRule("sim owner")) }
+            if roll < 94 { return .notPressed(.refused("sim control")) }
+            if roll < 96 { return .notPressed(.windowGone) }
+            if roll < 98 { return .menuStuck }
+            return rng.chance(50) ? .unconfirmed("sim no rule") : .conflict("sim other rule")
+        }
+    }
+
+    mutating func answer(_ item: Pending) {
+        switch item {
+        case .list:
+            if !quiet && rng.chance(12) {
+                let failures: [WindowsUnavailable] = [
+                    .noPermission, .unreadable("sim"), .noLuLu, .untrustedLuLu("sim"),
+                ]
+                let failure = failures[rng.below(failures.count)]
+                if failure == .noPermission && session == .usable { permitted = false }
+                _ = handle(.windowsListed(.failure(failure)))
+                return
+            }
+            var listed = windows.filter(\.present).map(\.token)
+            if !quiet && rng.chance(10) && !listed.isEmpty {
+                listed.remove(at: rng.below(listed.count))
+            }
+            let complete = quiet || rng.chance(85)
+            let onScreen = windows.contains(where: \.present)
+            if session == .usable { permitted = true }
+            _ = handle(
+                .windowsListed(
+                    .success(
+                        WindowList(
+                            lulu: lulu1, windows: listed, complete: complete, alertOnScreen: onScreen,
+                            listedAt: ticks))))
+        case .read(let token):
+            guard let window = windows.first(where: { $0.token == token }) else {
+                _ = handle(.windowRead(token, .invalid))
+                return
+            }
+            if !window.present {
+                _ = handle(
+                    .windowRead(token, rng.chance(70) ? .invalid : .reading(.unreadable(token, "sim"))))
+            } else if window.collapsed {
+                _ = handle(
+                    .windowRead(
+                        token,
+                        .reading(
+                            .collapsed(
+                                token, name: window.snapshot.name, endpoint: window.snapshot.endpoint.shown)))
+                )
+            } else if !quiet && rng.chance(12) {
+                _ = handle(.windowRead(token, .reading(.unreadable(token, "sim"))))
+            } else {
+                _ = handle(.windowRead(token, .reading(.full(window.snapshot))))
+            }
+        case .openDetails(let ticket):
+            var result: ControlResult = .done
+            if !quiet {
+                let roll = rng.below(100)
+                if roll >= 15 && roll < 25 { result = .held(.pointerMoved) }
+                if roll >= 25 && roll < 35 { result = .refused("sim triangle") }
+                if roll >= 35 && roll < 38 { result = .menuStuck }
+            }
+            if result == .done, let index = windows.firstIndex(where: { $0.token == ticket.alert.window }) {
+                windows[index].collapsed = false
+            }
+            _ = handle(.detailsOpened(ticket, result))
+        case .checkProcess(let ticket, let pid):
+            _ = handle(.processChecked(ticket, exited: exited.contains(pid)))
+        case .verify(let ticket, let request):
+            let outcome: VerificationOutcome
+            if quiet {
+                outcome =
+                    exited.contains(request.pid)
+                    ? .unverified("sim gone", process: nil)
+                    : .verified(makeProgram(path: request.path, pid: request.pid))
+            } else {
+                let roll = rng.below(100)
+                if roll < 8 {
+                    outcome = .unverified("sim check failed", process: nil)
+                } else if roll < 13 {
+                    outcome = .unverified(
+                        "sim other process",
+                        process: ProcessIdentity(pid: request.pid, startSeconds: 999, startMicroseconds: 0))
+                } else if roll < 16 {
+                    outcome = .startedAfterAlert(
+                        ProcessIdentity(pid: request.pid, startSeconds: 500, startMicroseconds: 0))
+                } else if exited.contains(request.pid) {
+                    outcome = .unverified("sim gone", process: nil)
+                } else {
+                    outcome = .verified(makeProgram(path: request.path, pid: request.pid))
+                }
+            }
+            _ = handle(.verified(ticket, outcome))
+        case .decide(let ticket, let input):
+            _ = handle(.decided(ticket, decideAnswer(input)))
+        case .lookUp(let ticket, _):
+            let result: NameResult =
+                quiet || rng.chance(70)
+                ? .bare
+                : .recovered(NameCandidate(name: "sim.example", sources: [.policy]))
+            _ = handle(.namesResolved(ticket, result))
+        case .judge(let ticket, let queries):
+            let outcomes = queries.map { _ -> JudgeOutcome in
+                if quiet || rng.chance(65) {
+                    return .scores(Scores(telemetry: 0, forbidden: 0, expected: 1, known: 1))
+                }
+                return rng.chance(70) ? .failed("sim gateway") : .dropped("sim dropped")
+            }
+            _ = handle(.judged(ticket, outcomes))
+        case .press(let order):
+            outstandingPresses.removeAll { $0 == order.ticket }
+            let result: PressResult
+            if quiet {
+                result = order.purpose == .closeEnded ? .closed : .confirmed(savedRuleID: "sim-rule")
+            } else {
+                result = randomPressResult(order)
+            }
+            var performed = true
+            switch result {
+            case .notPressed, .menuStuck: performed = false
+            default: performed = true
+            }
+            if performed {
+                performedIDs.insert(order.snapshot.id)
+                if result == .closed,
+                    let index = windows.firstIndex(where: { $0.token == order.snapshot.id.window })
+                {
+                    windows[index].present = false
+                }
+            }
+            pressCounter += 1
+            _ = handle(
+                .pressFinished(
+                    PressReport(
+                        ticket: order.ticket, result: result,
+                        operation: performed
+                            ? "sim-op-\(pressCounter)"
+                            : (result == .menuStuck ? "sim-op-\(pressCounter)" : nil),
+                        ledgerID: 3)))
+        case .watch(let watch):
+            let result: WatchResult
+            if quiet {
+                result = .expired
+            } else {
+                let roll = rng.below(100)
+                if roll < 60 {
+                    result = .clear
+                } else if roll < 90 {
+                    result = .expired
+                } else if roll < 95 {
+                    result = .unreadable
+                } else {
+                    result = .ruleAppeared("sim rule")
+                }
+            }
+            _ = handle(.watchChecked(operation: watch.operation, result))
+        }
+    }
+
+    mutating func run() {
+        journalReady = true
+        _ = handle(.journalLoaded(JournalState()))
+        sendSession(.usable)
+        sendSwitch(rng.chance(75))
+        sendPolicy()
+        for _ in 0..<260 {
+            now = now.advanced(by: .milliseconds(500))
+            randomExternal()
+            deliverSome(maxCount: 1 + rng.below(3))
+            _ = handle(.tick)
+            deliverSome(maxCount: rng.below(3))
+        }
+        quiet = true
+        if session == .locked { sendSession(.usable) }
+        if !switchOn { sendSwitch(true) }
+        if policyProblem {
+            policyProblem = false
+            sendPolicy()
+        }
+        if stopped { sendStopClear() }
+        for index in windows.indices { windows[index].collapsed = false }
+        for _ in 0..<360 {
+            now = now.advanced(by: .seconds(1))
+            drainAll()
+            _ = handle(.tick)
+            drainAll()
+        }
+        #expect(outstandingPresses.isEmpty)
+        for window in windows where window.present && !exited.contains(window.pid) {
+            if let summary = book.alerts.first(where: { $0.id.window == window.token }) {
+                #expect(summary.standing != .open)
+            }
+        }
+    }
+}
+
+@Test(arguments: Array(1...10))
+func randomSimulation(seed: Int) {
+    var run = RandomRun(seed: UInt64(seed))
+    run.run()
+}
