@@ -1,0 +1,411 @@
+import CoralCore
+import CoralTestSupport
+import Foundation
+import Testing
+
+@testable import CoralMac
+
+private final class FakeSigner: AppBundleSigning, Sendable {
+    struct State: Sendable {
+        var signed: [String] = []
+        var verified: [String] = []
+    }
+
+    let state = Locked(State())
+
+    func sign(bundle: URL) throws {
+        state.update { $0.signed.append(bundle.path()) }
+    }
+
+    func verifyStrict(bundle: URL) throws {
+        state.update { $0.verified.append(bundle.path()) }
+    }
+}
+
+// Real registration is not run here: every service below is this fake, and the
+// permission outcome stays unproven until it is run on a signed installed app.
+private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
+    struct State: Sendable {
+        var status: ListenerServiceStatus = .notRegistered
+        var statusAfterRegister: ListenerServiceStatus = .enabled
+        var registerCalls = 0
+        var unregisterCalls = 0
+        var failUnregister = false
+    }
+
+    let state = Locked(State())
+    let log: Locked<[String]>?
+
+    init(log: Locked<[String]>? = nil) { self.log = log }
+
+    func register() throws {
+        log?.update { $0.append("register") }
+        state.update {
+            $0.registerCalls += 1
+            $0.status = $0.statusAfterRegister
+        }
+    }
+
+    func unregister() throws {
+        log?.update { $0.append("unregister") }
+        if state.value.failUnregister {
+            throw NSError(
+                domain: "FakeService", code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "fake unregister failed"])
+        }
+        state.update {
+            $0.unregisterCalls += 1
+            $0.status = .notRegistered
+        }
+    }
+
+    func status() -> ListenerServiceStatus { state.value.status }
+
+    func openSystemSettingsLoginItems() {}
+}
+
+private struct Crash: Error {}
+
+@Suite struct InstallTests {
+    private var developerIdentity: SigningIdentity {
+        .developer(identity: "Apple Development: Example Person", teamID: "TESTTEAM001")
+    }
+
+    private func source(in folder: TemporaryFolder, content: String) throws -> URL {
+        let url = folder.url.appending(path: "source-\(UUID().uuidString)")
+        try Data(content.utf8).write(to: url)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: url.path())
+        return url
+    }
+
+    private func binaryText(at layout: InstallLayout) throws -> String {
+        try String(
+            contentsOf: layout.app.appending(path: "Contents/MacOS/coral"), encoding: .utf8)
+    }
+
+    private func makeInstaller(
+        home: URL,
+        layout: InstallLayout,
+        driver: FakeServiceDriver,
+        identity: SigningIdentity? = nil,
+        source: URL,
+        onStep: @escaping @Sendable (SwapStep) throws -> Void = { _ in }
+    ) -> CoralInstaller {
+        CoralInstaller(
+            layout: layout,
+            home: home,
+            sourceExecutable: source,
+            identity: identity ?? developerIdentity,
+            signer: FakeSigner(),
+            service: ListenerService(layout: layout, driver: driver),
+            onStep: onStep)
+    }
+
+    private func paths(home: URL, layout: InstallLayout) -> CoralPaths {
+        CoralPaths(home: home, dataDirectory: layout.dataDirectory)
+    }
+
+    private func switchIsOn(home: URL, layout: InstallLayout) throws -> Bool {
+        try Ledger(paths(home: home, layout: layout).database).isOn()
+    }
+
+    private func setSwitch(_ on: Bool, home: URL, layout: InstallLayout) throws {
+        try Ledger(paths(home: home, layout: layout).database).setOn(on)
+    }
+
+    private func linkTarget(home: URL) throws -> String {
+        try FileManager.default.destinationOfSymbolicLink(
+            atPath: home.appending(path: ".local/bin/coral").path())
+    }
+
+    @Test("C14.28: a fresh install writes the default policy, is switched off and links the binary")
+    func freshInstall() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        let driver = FakeServiceDriver()
+        let installer = makeInstaller(
+            home: home, layout: layout, driver: driver,
+            source: try source(in: folder, content: "v1"))
+
+        let lines = try installer.install()
+
+        let policy = paths(home: home, layout: layout).policy
+        #expect(lines.contains("installed default policy at \(policy.path())"))
+        let text = try String(contentsOf: policy, encoding: .utf8)
+        #expect(text.contains("on_undecided = \"leave\""))
+        var store = PolicyStore(home: home.path())
+        store.load(Data(text.utf8))
+        #expect(store.problem == nil)
+        #expect(store.policy?.onUndecided == .leave)
+
+        #expect(try switchIsOn(home: home, layout: layout) == false)
+        #expect(lines.contains("new installation: switch is off"))
+        #expect(try binaryText(at: layout) == "v1")
+        #expect(try linkTarget(home: home) == layout.app.appending(path: "Contents/MacOS/coral").path())
+        #expect(driver.state.value.registerCalls == 1)
+        #expect(lines.contains("background job registered: com.shi-on.coral.listener"))
+    }
+
+    @Test("An existing policy is never overwritten, on this install or the next")
+    func policyNeverOverwritten() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        let coralPaths = paths(home: home, layout: layout)
+        try FileManager.default.createDirectory(
+            at: coralPaths.policy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let sentinel = "sentinel policy: do not replace\n"
+        try Data(sentinel.utf8).write(to: coralPaths.policy)
+
+        for content in ["v1", "v2"] {
+            let installer = makeInstaller(
+                home: home, layout: layout, driver: FakeServiceDriver(),
+                source: try source(in: folder, content: content))
+            let lines = try installer.install()
+            #expect(
+                lines.contains(
+                    "policy already exists at \(coralPaths.policy.path()); leaving it unchanged"))
+            #expect(try String(contentsOf: coralPaths.policy, encoding: .utf8) == sentinel)
+            #expect(try binaryText(at: layout) == content)
+        }
+    }
+
+    @Test("C14.28: the switch survives a reinstall on and off, with the job swapped around it")
+    func switchSurvivesReinstall() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        let firstDriver = FakeServiceDriver()
+        let first = makeInstaller(
+            home: home, layout: layout, driver: firstDriver,
+            source: try source(in: folder, content: "v1"))
+        _ = try first.install()
+        try setSwitch(true, home: home, layout: layout)
+
+        let log = Locked<[String]>([])
+        let driver = FakeServiceDriver(log: log)
+        driver.state.update { $0.status = .enabled }
+        let second = makeInstaller(
+            home: home, layout: layout, driver: driver,
+            source: try source(in: folder, content: "v2"),
+            onStep: { step in log.update { $0.append(step.rawValue) } })
+        let lines = try second.install()
+
+        #expect(try switchIsOn(home: home, layout: layout))
+        #expect(lines.contains("switch unchanged: on"))
+        #expect(
+            log.value == [
+                "stagingReady", "unregister", "oldMovedAside", "newMovedIn", "installedVerified",
+                "register",
+            ])
+        #expect(try binaryText(at: layout) == "v2")
+
+        try setSwitch(false, home: home, layout: layout)
+        let third = makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v3"))
+        let thirdLines = try third.install()
+        #expect(try switchIsOn(home: home, layout: layout) == false)
+        #expect(thirdLines.contains("switch unchanged: off"))
+    }
+
+    @Test(arguments: [
+        SwapStep.stagingReady, .oldMovedAside, .newMovedIn, .installedVerified,
+    ])
+    func interruptedSwapRecovers(_ step: SwapStep) throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        let coralPaths = paths(home: home, layout: layout)
+        let first = makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1"))
+        _ = try first.install()
+        try setSwitch(true, home: home, layout: layout)
+        let policyBefore = try String(contentsOf: coralPaths.policy, encoding: .utf8)
+        let stopText = "{\"pid\": 7, \"reason\": \"test stop\"}\n"
+        try Data(stopText.utf8).write(to: coralPaths.stopFile)
+
+        let crashed = makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v2"),
+            onStep: { if $0 == step { throw Crash() } })
+        #expect(throws: Crash.self) { try crashed.install() }
+
+        // L08, install side: a working app remains, the switch and a saved
+        // stop survive, and the next run recovers the swap.
+        try crashed.recover()
+        let recovered = step == .newMovedIn || step == .installedVerified ? "v2" : "v1"
+        #expect(try binaryText(at: layout) == recovered)
+        #expect(!FileManager.default.fileExists(atPath: layout.stagingApp.path()))
+        #expect(!FileManager.default.fileExists(atPath: layout.backupApp.path()))
+        #expect(try switchIsOn(home: home, layout: layout))
+        #expect(try String(contentsOf: coralPaths.stopFile, encoding: .utf8) == stopText)
+        #expect(try String(contentsOf: coralPaths.policy, encoding: .utf8) == policyBefore)
+
+        let next = makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v3"))
+        _ = try next.install()
+        #expect(try binaryText(at: layout) == "v3")
+        #expect(try switchIsOn(home: home, layout: layout))
+    }
+
+    @Test("C14.29: a second installation under another name touches neither the first job nor its data")
+    func secondInstallationLeavesFirstAlone() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let final = InstallLayout.final(home: home)
+        let finalDriver = FakeServiceDriver()
+        let first = makeInstaller(
+            home: home, layout: final, driver: finalDriver,
+            source: try source(in: folder, content: "final"))
+        _ = try first.install()
+        try setSwitch(true, home: home, layout: final)
+        let finalPaths = paths(home: home, layout: final)
+        let policyBefore = try String(contentsOf: finalPaths.policy, encoding: .utf8)
+        let sentinel = finalPaths.data.appending(path: "sentinel.txt")
+        try Data("first data".utf8).write(to: sentinel)
+        let finalBinary = try binaryText(at: final)
+        let finalLink = try linkTarget(home: home)
+        let finalCounts = (finalDriver.state.value.registerCalls, finalDriver.state.value.unregisterCalls)
+
+        let next = InstallLayout.test(
+            app: home.appending(path: "Applications/Coral Next.app"),
+            dataDirectory: home.appending(path: "next-data"))
+        let nextDriver = FakeServiceDriver()
+        let second = makeInstaller(
+            home: home, layout: next, driver: nextDriver,
+            source: try source(in: folder, content: "next"))
+        _ = try second.install()
+
+        #expect(try binaryText(at: final) == finalBinary)
+        #expect(try switchIsOn(home: home, layout: final))
+        #expect(try String(contentsOf: sentinel, encoding: .utf8) == "first data")
+        #expect(try String(contentsOf: finalPaths.policy, encoding: .utf8) == policyBefore)
+        #expect(try linkTarget(home: home) == finalLink)
+        #expect(finalDriver.state.value.registerCalls == finalCounts.0)
+        #expect(finalDriver.state.value.unregisterCalls == finalCounts.1)
+
+        #expect(try binaryText(at: next) == "next")
+        #expect(try switchIsOn(home: home, layout: next) == false)
+        #expect(next.serviceLabel == "com.shi-on.coral.listener-coral-next")
+        let plistData = try Data(
+            contentsOf: next.app.appending(
+                path: "Contents/Library/LaunchAgents/\(next.servicePlistName)"))
+        let plist =
+            try PropertyListSerialization.propertyList(from: plistData, format: nil)
+            as? [String: Any]
+        #expect(plist?["Label"] as? String == next.serviceLabel)
+
+        _ = try second.uninstall()
+        #expect(try binaryText(at: final) == finalBinary)
+        #expect(try linkTarget(home: home) == finalLink)
+        #expect(finalDriver.state.value.unregisterCalls == finalCounts.1)
+        #expect(FileManager.default.fileExists(atPath: next.app.path(percentEncoded: false)))
+    }
+
+    @Test("C14.30 install side: ad hoc warns and never turns the switch on")
+    func adHocWarnsAndLeavesSwitchAlone() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+
+        let fresh = makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(), identity: .adHoc,
+            source: try source(in: folder, content: "dev"))
+        let freshLines = try fresh.install()
+        #expect(freshLines.contains { $0.contains("ad hoc") && $0.contains("refuses to act") })
+        #expect(try switchIsOn(home: home, layout: layout) == false)
+
+        try setSwitch(true, home: home, layout: layout)
+        let again = makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(), identity: .adHoc,
+            source: try source(in: folder, content: "dev2"))
+        let againLines = try again.install()
+        #expect(againLines.contains { $0.contains("ad hoc") })
+        #expect(try switchIsOn(home: home, layout: layout))
+    }
+
+    @Test("C14.33: uninstall removes the job plist and link, and keeps policy, ledger and bundle")
+    func uninstallKeepsPolicyLedgerAndBundle() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        let coralPaths = paths(home: home, layout: layout)
+        let driver = FakeServiceDriver()
+        let installer = makeInstaller(
+            home: home, layout: layout, driver: driver,
+            source: try source(in: folder, content: "v1"))
+        _ = try installer.install()
+
+        let plist = home.appending(path: "Library/LaunchAgents/\(layout.servicePlistName)")
+        try FileManager.default.createDirectory(
+            at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("job".utf8).write(to: plist)
+        let policyBefore = try Data(contentsOf: coralPaths.policy)
+        let ledgerBefore = try Data(contentsOf: coralPaths.database)
+
+        let lines = try installer.uninstall()
+
+        #expect(driver.state.value.unregisterCalls == 1)
+        #expect(!FileManager.default.fileExists(atPath: plist.path()))
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: home.appending(path: ".local/bin/coral").path()))
+        #expect(try Data(contentsOf: coralPaths.policy) == policyBefore)
+        #expect(try Data(contentsOf: coralPaths.database) == ledgerBefore)
+        #expect(try binaryText(at: layout) == "v1")
+        #expect(lines.contains("unregistered background job com.shi-on.coral.listener"))
+        #expect(lines.contains { $0.contains("kept policy") })
+        #expect(lines.contains { $0.contains("kept ledger") })
+        #expect(lines.contains { $0.contains("app bundle stays") })
+    }
+
+    @Test("Missing approval after registration is reported, not thrown")
+    func requiresApprovalReported() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        let driver = FakeServiceDriver()
+        driver.state.update { $0.statusAfterRegister = .requiresApproval }
+        let installer = makeInstaller(
+            home: home, layout: layout, driver: driver,
+            source: try source(in: folder, content: "v1"))
+
+        let lines = try installer.install()
+
+        #expect(lines.contains { $0.contains("waiting for approval") })
+        #expect(try binaryText(at: layout) == "v1")
+        #expect(try linkTarget(home: home).hasSuffix("Coral.app/Contents/MacOS/coral"))
+    }
+
+    @Test("A job that cannot be unregistered stops the swap and leaves the old app")
+    func unregisterFailureLeavesOldApp() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        let first = makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1"))
+        _ = try first.install()
+        try setSwitch(true, home: home, layout: layout)
+
+        let failing = FakeServiceDriver()
+        failing.state.update {
+            $0.status = .enabled
+            $0.failUnregister = true
+        }
+        let second = makeInstaller(
+            home: home, layout: layout, driver: failing,
+            source: try source(in: folder, content: "v2"))
+        #expect(throws: ListenerServiceError.self) { try second.install() }
+
+        #expect(try binaryText(at: layout) == "v1")
+        #expect(!FileManager.default.fileExists(atPath: layout.stagingApp.path()))
+        #expect(!FileManager.default.fileExists(atPath: layout.backupApp.path()))
+        #expect(try switchIsOn(home: home, layout: layout))
+    }
+}
