@@ -823,6 +823,33 @@ import Testing
         #expect(h.presses.count == 1)
     }
 
+    // MARK: - Watchdog progress (S5)
+
+    @Test("S5: listener progress does not advance while a press is in flight")
+    func progressFrozenDuringPress() async {
+        let h = Harness()
+        h.addRuleOnPress.update { $0 = false }
+        let snap = h.snapshot(number: 1, pid: 1702)
+        h.addWindow(snap)
+        h.verifyOK(pid: 1702)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
+        // The press is in flight confirming: both the loop and the confirmation are parked.
+        await h.clock.waitForSleepers(2)
+        let frozen = listener.progress
+        await h.step(seconds: 3)
+        #expect(
+            listener.progress == frozen,
+            "a press stuck in flight must starve progress so the watchdog can fire")
+        // Once the press finishes, ticks (and progress) resume.
+        h.rules.state.update { $0.append(h.savedRule(for: snap, action: .allow)) }
+        await h.stepUntil({ listener.progress > frozen }, seconds: 30)
+        #expect(listener.progress > frozen)
+        await h.stop(listener, run)
+    }
+
     // MARK: - Switched off
 
     @Test("switched off records what Coral would have done, presses and opens nothing")

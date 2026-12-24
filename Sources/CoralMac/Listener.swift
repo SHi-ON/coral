@@ -299,8 +299,10 @@ public actor Listener {
             if !pressInFlight {
                 await pollExternal()
                 await deliver(.tick)
+                // Progress counts delivered ticks only: a press wedged in a synchronous
+                // call must starve this counter so the watchdog's 90 s exit can fire.
+                progressBox.withLock { $0 += 1 }
             }
-            progressBox.withLock { $0 += 1 }
             let now = clock.now
             next = next.advanced(by: Self.tickInterval)
             if next <= now { next = now.advanced(by: Self.tickInterval) }
