@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Why an install or uninstall could not be finished.
@@ -77,7 +78,7 @@ public struct CoralInstaller: Sendable {
     /// Installs or updates this layout. Returns one line per fact, for the
     /// command to print.
     public func install() throws -> [String] {
-        var lines = [try writeDefaultPolicyIfMissing()]
+        var lines = try writeDefaultPolicyIfMissing()
 
         let ledgerExisted = FileManager.default.fileExists(
             atPath: paths.database.path(percentEncoded: false))
@@ -138,32 +139,64 @@ public struct CoralInstaller: Sendable {
         try AppBundleInstaller(layout: layout, signer: signer).recover()
     }
 
-    private func writeDefaultPolicyIfMissing() throws -> String {
+    /// The default policy, created with mode 0600 and never overwritten. A folder Coral creates is
+    /// restricted to 0700; a folder that was already there keeps its permissions and is only noted
+    /// when it is world-readable.
+    private func writeDefaultPolicyIfMissing() throws -> [String] {
         let folder = paths.policy.deletingLastPathComponent()
+        let folderPath = folder.path(percentEncoded: false)
+        let policyPath = paths.policy.path(percentEncoded: false)
+        let existed = FileManager.default.fileExists(atPath: folderPath)
         do {
             try FileManager.default.createDirectory(
                 at: folder, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
         } catch {
             throw InstallError(
-                "creating \(folder.path(percentEncoded: false)) failed: \(error.localizedDescription)")
+                "creating \(folderPath) failed: \(error.localizedDescription)")
         }
-        do {
-            try Data(Self.defaultPolicyText.utf8).write(
-                to: paths.policy, options: [.withoutOverwriting])
-        } catch {
-            if FileManager.default.fileExists(atPath: paths.policy.path(percentEncoded: false)) {
-                return
-                    "policy already exists at \(paths.policy.path(percentEncoded: false)); "
-                    + "leaving it unchanged"
+        var lines: [String] = []
+        if existed {
+            let mode =
+                (try? FileManager.default.attributesOfItem(atPath: folderPath))?[.posixPermissions]
+                as? Int
+            if let mode, mode & 0o004 != 0 {
+                lines.append(
+                    "note: the policy folder at \(folderPath) already existed and is world-readable; "
+                        + "leaving its permissions unchanged")
+            }
+        } else {
+            do {
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: 0o700], ofItemAtPath: folderPath)
+            } catch {
+                throw InstallError(
+                    "making \(folderPath) private failed: \(error.localizedDescription)")
+            }
+        }
+        let descriptor = Darwin.open(
+            policyPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else {
+            if errno == EEXIST {
+                lines.append(
+                    "policy already exists at \(policyPath); leaving it unchanged")
+                return lines
             }
             throw InstallError(
-                "writing the default policy at \(paths.policy.path(percentEncoded: false)) "
-                    + "failed: \(error.localizedDescription)")
+                "writing the default policy at \(policyPath) failed: "
+                    + String(cString: strerror(errno)))
         }
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600], ofItemAtPath: paths.policy.path(percentEncoded: false))
-        return "installed default policy at \(paths.policy.path(percentEncoded: false))"
+        defer { close(descriptor) }
+        do {
+            try PrivateFile.writeAll(Data(Self.defaultPolicyText.utf8), to: descriptor)
+            try PrivateFile.flush(descriptor)
+        } catch {
+            unlink(policyPath)
+            throw InstallError(
+                "writing the default policy at \(policyPath) failed: \(error.localizedDescription)")
+        }
+        lines.append("installed default policy at \(policyPath)")
+        return lines
     }
 
     private func registrationLine(_ status: ListenerServiceStatus) -> String {

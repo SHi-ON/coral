@@ -114,6 +114,11 @@ private struct Crash: Error {}
         try Ledger(paths(home: home, layout: layout).database).setOn(on)
     }
 
+    private func modeBits(_ url: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path())
+        return try #require(attributes[.posixPermissions] as? Int)
+    }
+
     private func linkTarget(home: URL) throws -> String {
         try FileManager.default.destinationOfSymbolicLink(
             atPath: home.appending(path: ".local/bin/coral").path())
@@ -146,6 +151,41 @@ private struct Crash: Error {}
         #expect(try linkTarget(home: home) == layout.app.appending(path: "Contents/MacOS/coral").path())
         #expect(driver.state.value.registerCalls == 1)
         #expect(lines.contains("background job registered: com.shi-on.coral.listener"))
+    }
+
+    @Test("The default policy is 0600 and a pre-existing wide-open folder is only noted")
+    func defaultPolicyModes() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        let coralPaths = paths(home: home, layout: layout)
+        let policyFolder = coralPaths.policy.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: policyFolder, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: policyFolder.path())
+        let installer = makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1"))
+
+        let lines = try installer.install()
+
+        #expect(lines.contains { $0.contains("world-readable") && $0.contains(policyFolder.path()) })
+        #expect(try modeBits(policyFolder) == 0o755)
+        #expect(try modeBits(coralPaths.policy) == 0o600)
+        #expect(
+            try String(contentsOf: coralPaths.policy, encoding: .utf8).contains("on_undecided = \"leave\""))
+
+        // A fresh install creates the policy folder at 0700.
+        let freshFolder = try TemporaryFolder()
+        let freshHome = freshFolder.url
+        let freshLayout = InstallLayout.final(home: freshHome)
+        let freshPaths = paths(home: freshHome, layout: freshLayout)
+        let freshInstaller = makeInstaller(
+            home: freshHome, layout: freshLayout, driver: FakeServiceDriver(),
+            source: try source(in: freshFolder, content: "v1"))
+        _ = try freshInstaller.install()
+        #expect(try modeBits(freshPaths.policy.deletingLastPathComponent()) == 0o700)
+        #expect(try modeBits(freshPaths.policy) == 0o600)
     }
 
     @Test("An existing policy is never overwritten, on this install or the next")
