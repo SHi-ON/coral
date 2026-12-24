@@ -178,7 +178,7 @@ extension AlertBook {
         switch result {
         case .done, .menuStuck: break
         case .held: wait(index, .zero, "you are using the alert", now: now)
-        case .refused(let why): retry(index, "details cannot be opened: \(why)", now: now)
+        case .refused(let why), .changed(let why): retry(index, "details cannot be opened: \(why)", now: now)
         }
     }
 

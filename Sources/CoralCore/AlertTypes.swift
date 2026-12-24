@@ -142,6 +142,8 @@ public enum ControlResult: Hashable, Sendable {
     case held(OwnerActivity)
     /// The control is missing, disabled, not unique or did not take the value.
     case refused(String)
+    /// The window, its fingerprint or its controls differ from the bound reading, or the element is invalid.
+    case changed(String)
     /// The scope menu could not be closed. Coral stops.
     case menuStuck
 }
@@ -150,4 +152,6 @@ public enum PressAttempt: Hashable, Sendable {
     /// `AXPress` was called. An error from it proves nothing either way.
     case performed(error: String?)
     case notPerformed(String)
+    case held(OwnerActivity)
+    case changed(String)
 }
