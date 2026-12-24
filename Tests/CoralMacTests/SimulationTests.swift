@@ -975,3 +975,981 @@ private final class SimRun: @unchecked Sendable {
                     "seed \(seed): press report for a press that is not out")
             }
             outstandingPress = nil
+        }
+        applyMirror(event)
+        let effects = book.handle(event, now: now)
+        assertEffects(effects)
+        effectsQueue.append(contentsOf: effects)
+    }
+
+    private func assertRest() {
+        let violations = driver.state.value.violations
+        if violations.count > violationsChecked {
+            Issue.record(
+                "seed \(seed) tick \(tickIndex): \(violations[violationsChecked...].joined(separator: "; "))")
+            violationsChecked = violations.count
+        }
+        var intent: PressIntent?
+        do { intent = try journalFile.load().intent } catch { intent = nil }
+        if intent != nil {
+            #expect(
+                cachedStopReason != nil,
+                "seed \(seed) tick \(tickIndex): leftover journal intent with no stop")
+        }
+    }
+
+    // MARK: - Effect execution (the listener's, over the real press, journal and ledger)
+
+    private func schedule(_ kind: SimPending, afterTicks delay: Int) {
+        seq += 1
+        pending.append((due: tickIndex + delay, seq: seq, kind: kind))
+    }
+
+    private func drain() async {
+        var iterations = 0
+        while !effectsQueue.isEmpty {
+            iterations += 1
+            if iterations > 100_000 {
+                Issue.record("seed \(seed) tick \(tickIndex): effect drain runaway")
+                effectsQueue.removeAll()
+                break
+            }
+            await executeEffect(effectsQueue.removeFirst())
+        }
+        assertRest()
+    }
+
+    private func executeEffect(_ effect: Effect) async {
+        switch effect {
+        case .listWindows:
+            deliver(.windowsListed(driver.list()))
+        case .readWindow(let token):
+            deliver(.windowRead(token, driver.read(token)))
+        case .openDetails(let ticket, let binding):
+            let result = driver.openDetails(binding.window)
+            if result == .done {
+                let reading = driver.read(binding.window)
+                deliver(.detailsOpened(ticket, result))
+                deliver(.windowRead(binding.window, reading))
+            } else {
+                deliver(.detailsOpened(ticket, result))
+            }
+        case .checkProcess(let ticket, let pid):
+            deliver(.processChecked(ticket, exited: verifier.hasExited(pid: pid)))
+        case .verify(let ticket, let request):
+            let outcome = await verifier.verify(request)
+            if case .verified(let program) = outcome {
+                if let first = verifiedIdentityByAlert[ticket.alert], first != program.process {
+                    changedAlertIDs.insert(ticket.alert)
+                } else if verifiedIdentityByAlert[ticket.alert] == nil {
+                    verifiedIdentityByAlert[ticket.alert] = program.process
+                }
+            }
+            var delay = verifyDelayForPID.removeValue(forKey: request.pid) ?? 0
+            if delay == 0, rng.chance(6) { delay = rng.below(5) }
+            if delay == 0 {
+                deliver(.verified(ticket, outcome))
+            } else {
+                schedule(.verify(ticket, outcome), afterTicks: delay)
+            }
+        case .decide(let ticket, let input):
+            deliver(.decided(ticket, decideAnswer(input)))
+        case .lookUp(let ticket, let query):
+            let result = await Names.resolve(query, with: resolver, clock: clock)
+            let delay = rng.chance(15) ? rng.below(3) : 0
+            if delay == 0 {
+                deliver(.namesResolved(ticket, result))
+            } else {
+                schedule(.lookUp(ticket, result), afterTicks: delay)
+            }
+        case .judge(let ticket, let queries):
+            let outcomes = await judge.judge(queries)
+            var delay = judgeDelayNext ?? 0
+            judgeDelayNext = nil
+            if delay == 0, queries.contains(where: { $0.host == "checker.example" }), !identityJudgeDelayed {
+                identityJudgeDelayed = true
+                delay = 40
+            } else if delay == 0, rng.chance(10) {
+                delay = 1 + rng.below(8)
+            }
+            if delay == 0 {
+                deliver(.judged(ticket, outcomes))
+            } else {
+                schedule(.judge(ticket, outcomes), afterTicks: delay)
+            }
+        case .press(let order):
+            schedulePress(order)
+        case .record(let record):
+            writeRecord(record)
+        case .stop(let reason):
+            do {
+                try await press.recordStop(reason: reason)
+                cachedStopReason = reason
+                // The book stopped itself before emitting this effect; its stop reason is
+                // already the delivered one, so the next clear is seen as a change.
+                lastDeliveredStop = reason
+            } catch {
+                Issue.record("seed \(seed): stop could not be stored: \(error)")
+            }
+        case .retireIntent(let operation):
+            do { try await press.retireIntent(operation: operation) } catch {
+                Issue.record("seed \(seed): intent could not be retired: \(error)")
+            }
+        case .forgetPressed(let mark):
+            do { try await press.forgetPressed(mark) } catch {
+                Issue.record("seed \(seed): pressed mark could not be forgotten: \(error)")
+            }
+        case .addWatch(let watch):
+            activeWatches.insert(watch.operation)
+            do { try await press.addWatch(watch) } catch {
+                Issue.record("seed \(seed): watch could not be added: \(error)")
+            }
+            if rng.chance(40) {
+                scheduleWatchRule(path: watch.path)
+            }
+        case .checkWatch(let watch):
+            let result = await press.checkWatch(watch)
+            deliver(.watchChecked(operation: watch.operation, result))
+        case .endWatch(let operation):
+            activeWatches.remove(operation)
+            do { try await press.endWatch(operation: operation) } catch {
+                Issue.record("seed \(seed): watch could not be ended: \(error)")
+            }
+        case .notify, .reportLuLuRestart, .note:
+            break
+        }
+    }
+
+    private func schedulePress(_ order: PressOrder) {
+        let delay: Int
+        if !firstPressDelayUsed {
+            firstPressDelayUsed = true
+            delay = 12
+            fingerprintFaultDone = true
+            fingerprintFaultTick = tickIndex + 2
+            fingerprintFaultWindow = order.snapshot.id.window.number
+        } else {
+            delay = tickIndex <= 240 ? rng.below(3) : 0
+        }
+        pendingPress = (order, tickIndex + delay)
+    }
+
+    private func writeRecord(_ record: AlertRecord) {
+        if case .pressed = record.outcome, let ledgerID = record.ledgerID {
+            do {
+                try ledger.markApplied(ledgerID, savedRuleID: record.savedRuleID)
+                if let saved = record.savedRuleID {
+                    if var cache = savedIDsCache {
+                        cache.insert(saved)
+                        savedIDsCache = cache
+                    }
+                }
+            } catch {
+                Issue.record("seed \(seed): ledger markApplied failed: \(error)")
+            }
+        }
+        do {
+            try decisionLog.append(LogRecord(record, at: clock.wall.now))
+        } catch {
+            Issue.record("seed \(seed): decision log append failed: \(error)")
+        }
+    }
+
+    // The decision step, as Listener.decideAnswer builds it.
+    private func decideAnswer(_ input: DecisionInput) -> DecisionAnswer {
+        guard let policy = policyStore.actingPolicy else {
+            return .retry(.unavailable("no policy is loaded"))
+        }
+        do {
+            let allRules = try rules.rules()
+            let choices =
+                try ledger.ownerChoices()
+                + RulesArchive.ownerChoices(allRules, savedByCoral: coralSavedIDs())
+            let context = Decide.Context(
+                policy: policy, ownerChoices: choices, saved: savedScores(for: input),
+                nameQuery: nameQuery(for: input, policy: policy, allRules: allRules),
+                judgeProgram: Decide.JudgeProgram(
+                    path: JudgeCommand.judgeProgramPath(policy.judge.omp, environment: environment)),
+                home: home, now: clock.wall.now)
+            return Decide.decide(input, in: context)
+        } catch {
+            return .retry(.unavailable("\(error)"))
+        }
+    }
+
+    private func coralSavedIDs() -> Set<String> {
+        if let cache = savedIDsCache { return cache }
+        let loaded = Set(
+            ((try? ledger.entries(verdict: nil, limit: Int.max)) ?? []).filter(\.applied).map(\.rule.uuid))
+        savedIDsCache = loaded
+        return loaded
+    }
+
+    private func savedScores(for input: DecisionInput) -> Decide.SavedScores? {
+        let entry = try? ledger.entry(for: connectionKey(for: input))
+        guard let entry, let scores = entry.decision.scores, let basis = entry.decision.basis
+        else { return nil }
+        return Decide.SavedScores(
+            scores: scores, basis: basis, decided: entry.decided, applied: entry.applied)
+    }
+
+    private func connectionKey(for input: DecisionInput) -> ConnectionKey {
+        let endpoint = input.snapshot.endpoint
+        let host = endpoint.shown == "unknown" ? (endpoint.address ?? endpoint.shown) : endpoint.shown
+        return ConnectionKey(
+            key: input.program.key, path: input.program.path, signer: input.program.signer,
+            host: host, port: String(endpoint.port))
+    }
+
+    private func nameQuery(
+        for input: DecisionInput, policy: Policy, allRules: [LuLuRule]  // rules of LuLu, for names
+    ) -> NameQuery? {
+        let endpoint = input.snapshot.endpoint
+        let addressText: String? =
+            if IPAddress(endpoint.shown) != nil {
+                endpoint.shown
+            } else if endpoint.shown == "unknown" {
+                endpoint.address
+            } else {
+                nil
+            }
+        guard let addressText, let address = IPAddress(normalizedHost(addressText)) else {
+            return nil
+        }
+        var policyNames = policy.sharedHosts
+        for entry in policy.allow + policy.block {
+            for host in entry.hosts {
+                if case .name(let name) = host { policyNames.append(name) }
+            }
+        }
+        return Names.query(
+            address: address, shownNames: input.shownNames, policyNames: policyNames,
+            rules: allRules, key: input.program.key)
+    }
+
+    // MARK: - Polling the outside world, as the listener does every tick
+
+    private func pollExternal(force: Bool = false) {
+        let status = session.status()
+        if force || status != sessionMirror { deliver(.session(status)) }
+        let on = (try? ledger.isOn()) ?? false
+        if force || on != switchMirror { deliver(.switchChanged(on: on)) }
+        if force || cachedStopReason != lastDeliveredStop {
+            deliver(.stopChanged(reason: cachedStopReason))
+        }
+        reloadPolicy(force: force)
+        let revision = (try? ledger.revision()) ?? lastDeliveredRevision ?? 0
+        if force || revision != lastDeliveredRevision {
+            deliver(.ownerDecisionsChanged(revision: revision))
+        }
+    }
+
+    private func reloadPolicy(force: Bool = false) {
+        let (version, data) = policyBox.value
+        guard force || version != policyLoadedVersion else { return }
+        policyLoadedVersion = version
+        if let data {
+            policyStore.load(data)
+        } else {
+            policyStore.fail("the policy file is missing")
+        }
+        let status = policyStore.status
+        if force || status != lastDeliveredPolicy {
+            deliver(.policyChanged(status))
+        }
+    }
+
+    // MARK: - Press execution and listener restarts
+
+    private func isAnswer(_ order: PressOrder) -> Bool {
+        if case .answer = order.purpose { return true }
+        return false
+    }
+
+    private func executeDuePresses() async {
+        var guardCount = 0
+        while let pending = pendingPress, pending.due <= tickIndex {
+            guardCount += 1
+            if guardCount > 100 {
+                Issue.record("seed \(seed) tick \(tickIndex): press execution runaway")
+                return
+            }
+            pendingPress = nil
+            await executePress(pending.order)
+        }
+    }
+
+    private func executePress(_ order: PressOrder) async {
+        driver.state.update {
+            $0.pressActive = true
+            $0.scopeChangedDuringPress = false
+        }
+        if tickIndex > pressModeArmUntil {
+            driver.state.update {
+                $0.nextMode = .landed
+                $0.nextSelectMode = .normal
+                $0.nextDurationMode = .normal
+            }
+        }
+        let armLock = !lockFlipDone && tickIndex <= 240 && isAnswer(order)
+        let flipsBefore = verifier.state.value.flipFiredCount
+        if armLock { verifier.state.update { $0.flipSessionAfterVerify = true } }
+
+        let mode = peekPressMode(order)
+        let killEligible =
+            mode == .errorNoRule || mode == .closeStay || mode == .landedNoRule
+        let killArmed = killEligible && killsDone < 2 && tickIndex <= 240 && rng.chance(35)
+        let performedBefore = driver.state.value.performed.count
+        let box = Locked<PressReport?>(nil)
+        let pressNow: Press = press
+        let task: Task<PressReport, Never> = Task {
+            let report = await pressNow.press(order)
+            box.update { $0 = report }
+            return report
+        }
+        var killed = false
+        var spins = 0
+        while box.value == nil {
+            if killArmed, driver.state.value.performed.count > performedBefore {
+                task.cancel()
+                killed = true
+                break
+            }
+            // Advance the confirmation clock only once the press has landed: before that,
+            // moving fake time would stretch the wall-clock gap between the journal intent
+            // and the saved rule that the expiry tolerance is measured against.
+            if driver.state.value.performed.count > performedBefore {
+                clock.advance(by: .milliseconds(250))
+            }
+            spins += 1
+            if spins > 1_000_000 {
+                Issue.record("seed \(seed) tick \(tickIndex): press task did not finish")
+                task.cancel()
+                killed = true
+                break
+            }
+            await Task.yield()
+        }
+        driver.state.update { $0.pressActive = false }
+        if armLock {
+            verifier.state.update { $0.flipSessionAfterVerify = false }
+            if verifier.state.value.flipFiredCount > flipsBefore {
+                lockFlipDone = true
+                lockFlipUntilTick = tickIndex + 15
+            }
+        }
+        if killed {
+            killsDone += 1
+            var operation: String?
+            do { operation = try journalFile.load().intent?.operation } catch { operation = nil }
+            if let operation { killedOps.insert(operation) }
+            _ = await task.value
+            await restartListener()
+            return
+        }
+        let report: PressReport
+        if let boxed = box.value {
+            report = boxed
+        } else {
+            report = await task.value
+        }
+        promote()
+        deliver(.pressFinished(report))
+        await drain()
+        promote()
+    }
+
+    private func peekPressMode(_ order: PressOrder) -> SimDriver.Mode {
+        let state = driver.state.value
+        if let own = state.modeForWindow[order.snapshot.id.window.number] { return own }
+        return state.nextMode
+    }
+
+    private func restartListener() async {
+        verifiedIdentityByAlert = [:]
+        changedAlertIDs = []
+        pending.removeAll()
+        pendingPress = nil
+        outstandingPress = nil
+        activeWatches = []
+        book = AlertBook()
+        sessionMirror = .locked
+        switchMirror = false
+        permittedMirror = false
+        journalLoadedMirror = false
+        journalDamagedMirror = false
+        lastDeliveredStop = nil
+        lastDeliveredPolicy = PolicyStatus(fingerprint: "")
+        lastDeliveredRevision = nil
+        policyLoadedVersion = -1
+        savedIDsCache = nil
+        press = makePress()
+        let recovery = await press.recover()
+        for completed in recovery.completed {
+            recoveredCompleted.append(completed)
+            var line = LogRecord(
+                notice: "a press interrupted by a restart was proven from LuLu's rules",
+                at: clock.wall.now)
+            line.verdict = completed.action == .allow ? .allow : .block
+            line.source = .listener
+            line.program = completed.program.map { DisplayText.clean($0.path) }
+            line.host = DisplayText.clean(completed.endpoint.shown)
+            line.ip = completed.endpoint.address.map { DisplayText.clean($0) }
+            line.port = completed.endpoint.port
+            line.savedRuleUUID = completed.savedRuleID
+            line.ledgerID = completed.ledgerID
+            switch completed.duration {
+            case .always: line.duration = "always"
+            case .once: line.duration = "once"
+            case .hours(let hours): line.duration = "expires in \(hours) hours"
+            }
+            do {
+                try decisionLog.append(line)
+            } catch {
+                Issue.record("seed \(seed): recovered record failed: \(error)")
+            }
+            if var cache = savedIDsCache {
+                cache.insert(completed.savedRuleID)
+                savedIDsCache = cache
+            }
+        }
+        if let damaged = recovery.damaged {
+            deliver(.journalDamaged(damaged))
+        } else {
+            if let stopReason = recovery.stopReason {
+                cachedStopReason = stopReason
+                deliver(.stopChanged(reason: stopReason))
+            }
+            deliver(.journalLoaded(recovery.state))
+            activeWatches = Set(recovery.state.watches.map(\.operation))
+            if let failure = recovery.failure {
+                deliver(.storageFailed(failure))
+            }
+        }
+        cachedStopReason = stopReasonFromFile() ?? cachedStopReason
+        pollExternal(force: true)
+        await drain()
+    }
+
+    // MARK: - The world and its faults
+
+    private func visibleNumbers() -> [UInt64] {
+        let state = driver.state.value
+        return state.order.filter { number in
+            guard let win = state.windows[number] else { return false }
+            return win.visible && !win.removed
+        }
+    }
+
+    private func randomVisible() -> UInt64? {
+        let visible = visibleNumbers()
+        guard !visible.isEmpty else { return nil }
+        return visible[rng.below(visible.count)]
+    }
+
+    private func randomPID() -> Int32? {
+        let pids = specs.map(\.pid).filter { $0 != identityPID && $0 != specs[1].pid }
+        guard !pids.isEmpty else { return nil }
+        return pids[rng.below(pids.count)]
+    }
+
+    private func promote() {
+        driver.state.update { state in
+            var visibleCount = state.windows.values.filter { $0.visible && !$0.removed }.count
+            for number in state.order where visibleCount < 8 {
+                if var win = state.windows[number], !win.removed, !win.visible {
+                    win.visible = true
+                    state.windows[number] = win
+                    visibleCount += 1
+                }
+            }
+        }
+    }
+
+    private func setExited(_ pid: Int32, _ exited: Bool) {
+        verifier.state.update { $0.procs[pid]?.exited = exited }
+    }
+
+    private func relaunch(pid: Int32, unreadable: Bool) {
+        verifier.state.update { state in
+            guard var proc = state.procs[pid] else { return }
+            proc.identity = ProcessIdentity(
+                pid: pid, startSeconds: 500 + UInt64(tickIndex), startMicroseconds: 0)
+            proc.exited = false
+            proc.startUnreadable = unreadable
+            proc.stamp = FileStamp(
+                device: proc.stamp.device, inode: proc.stamp.inode, size: proc.stamp.size,
+                modified: proc.stamp.modified + 1, changed: proc.stamp.changed)
+            state.procs[pid] = proc
+        }
+    }
+
+    private func changeFingerprint(window number: UInt64) {
+        driver.state.update { state in
+            guard var win = state.windows[number], !win.removed else { return }
+            let old = win.snapshot
+            let stamp = "11:11:\(number)"
+            let fingerprint = AlertID.fingerprint(
+                pid: old.pid, path: old.path, endpoint: old.endpoint, timeStamp: stamp)
+            win.snapshot = AlertSnapshot(
+                id: AlertID(window: old.id.window, fingerprint: fingerprint), pid: old.pid,
+                name: old.name, path: old.path, args: old.args, timeStamp: stamp,
+                endpoint: old.endpoint, scope: .process, duration: .always)
+            win.collapsed = false
+            state.windows[number] = win
+            state.durations[number] = nil
+        }
+    }
+
+    private func restartLuLu() {
+        driver.state.update { state in
+            let next = ProcessIdentity(
+                pid: state.lulu.pid + 1, startSeconds: state.lulu.startSeconds + 7,
+                startMicroseconds: 0)
+            state.lulu = next
+            for number in state.order {
+                if var win = state.windows[number] {
+                    var snapshot = win.snapshot
+                    snapshot.id = AlertID(
+                        window: WindowToken(lulu: next, number: number),
+                        fingerprint: snapshot.id.fingerprint)
+                    win.snapshot = snapshot
+                    state.windows[number] = win
+                }
+            }
+        }
+    }
+
+    private func scheduleWatchRule(path: String) {
+        let tick = tickIndex + 6
+        watchRulePending.append((tick, path))
+    }
+
+    private func blockRule(path: String, uuid: String) -> LuLuRule {
+        LuLuRule(
+            uuid: uuid, key: Self.toolProgram.key, path: path, name: "tool",
+            signer: .unsigned, host: "*", port: "443", action: .block, kind: 3,
+            matchType: .exact, disabled: false,
+            created: Int(clock.date.timeIntervalSince1970), scope: 1, expiration: nil, pid: nil,
+            temporary: false)
+    }
+
+    private func injectOwnerDecision() {
+        guard !ownerFaultDone, let spec = specs.first(where: { $0.kind == .judgeLeave }),
+            let program = verifier.state.value.procs[spec.pid]?.program
+        else { return }
+        ownerFaultDone = true
+        let rule = LuLuRule(
+            uuid: "", key: program.key, path: program.path, name: program.name,
+            signer: program.signer, host: spec.host, port: String(spec.port), action: .block,
+            kind: 3, matchType: .exact, disabled: false,
+            created: Int(clock.date.timeIntervalSince1970), scope: 1, expiration: nil, pid: nil,
+            temporary: false)
+        let decision = Decision(
+            verdict: .block, source: .owner, reason: "the owner saved a block for this connection")
+        _ = try? ownerLedger.record(rule, decision, at: clock.wall.now)
+    }
+
+    private func injectOwnerRule() {
+        guard !ownerFaultDone else { return }
+        let spec =
+            specs.first(where: { $0.kind == .judgeAllow && $0.number > 8 })
+            ?? specs.first(where: { $0.kind == .judgeAllow })
+        guard let spec else { return }
+        ownerFaultDone = true
+        let program = program(for: spec)
+        let uuid = "sim-owner-block-\(seed)"
+        rules.append(
+            LuLuRule(
+                uuid: uuid, key: program.key, path: program.path, name: program.name,
+                signer: program.signer, host: spec.host, port: String(spec.port), action: .block,
+                kind: 3, matchType: .exact, disabled: false,
+                created: Int(clock.date.timeIntervalSince1970), scope: 1, expiration: nil,
+                pid: nil, temporary: false))
+        faultRuleUUIDs.insert(uuid)
+    }
+
+    private func syncDesiredStates() {
+        let tick = tickIndex
+        let locked =
+            (structuralLockFrom <= tick && tick < structuralLockUntil)
+            || tick < randomLockUntil || tick < lockFlipUntilTick
+        session.set(locked ? .locked : .usable)
+        let on = !(tick < switchOffUntil)
+        if on != ledgerOnLive {
+            _ = try? ledger.setOn(on)
+            ledgerOnLive = on
+        }
+        let desired: Data =
+            tick < policyBrokenUntil
+            ? Self.policyBroken : ((flipFrom <= tick && tick < flipUntil) ? Self.policyB : Self.policyA)
+        if desired != policyBox.value.1 {
+            policyBox.update {
+                $0.0 += 1
+                $0.1 = desired
+            }
+        }
+    }
+
+    private func expireWorldEpisodes() {
+        let tick = tickIndex
+        let expiredActivity = activityUntil.filter { tick >= $0.value }.map(\.key)
+        let expiredDetails = detailsClosedUntil.filter { tick >= $0.value }.map(\.key)
+        guard !expiredActivity.isEmpty || !expiredDetails.isEmpty else { return }
+        driver.state.update { state in
+            for number in expiredActivity { state.activity[number] = nil }
+            for number in expiredDetails {
+                if var win = state.windows[number] {
+                    win.collapsed = false
+                    state.windows[number] = win
+                }
+            }
+        }
+        for number in expiredActivity { activityUntil[number] = nil }
+        for number in expiredDetails { detailsClosedUntil[number] = nil }
+    }
+
+    private func injectFaults() async {
+        let tick = tickIndex
+        if tick == 10 { relaunch(pid: identityPID, unreadable: true) }
+        if tick == 12 {
+            flipFrom = 12
+            flipUntil = 16
+        }
+        if tick == 40 { driver.state.update { $0.emptyUntilTick = max($0.emptyUntilTick, 53) } }
+        for spec in specs where spec.deathTick == tick { setExited(spec.pid, true) }
+        if tick == fingerprintFaultTick { changeFingerprint(window: fingerprintFaultWindow) }
+        if let first = restartTicks.first, tick >= first, pendingPress == nil {
+            restartTicks.removeFirst()
+            await restartListener()
+        }
+        if tick == luluRestartTick, !luluRestartDone {
+            luluRestartDone = true
+            restartLuLu()
+        }
+        let dueWatches = watchRulePending.filter { $0.tick == tick }
+        watchRulePending.removeAll { $0.tick == tick }
+        for due in dueWatches {
+            let uuid = "sim-watch-rule-\(tick)-\(due.path)"
+            rules.append(blockRule(path: due.path, uuid: uuid))
+            faultRuleUUIDs.insert(uuid)
+        }
+
+        if rng.chance(2) { randomLockUntil = max(randomLockUntil, tick + 4 + rng.below(24)) }
+        if rng.chance(2) {
+            driver.state.update {
+                $0.permittedUntilTick = max($0.permittedUntilTick, tick + 4 + rng.below(16))
+            }
+        }
+        if rng.chance(3) { switchOffUntil = max(switchOffUntil, tick + 6 + rng.below(24)) }
+        if rng.chance(1) {
+            policyBrokenUntil = max(policyBrokenUntil, tick + 8 + rng.below(20))
+        } else if rng.chance(1), !(flipFrom <= tick && tick < flipUntil) {
+            flipFrom = tick
+            flipUntil = tick + 8 + rng.below(16)
+        }
+        if rng.chance(2) {
+            driver.state.update { $0.emptyUntilTick = max($0.emptyUntilTick, tick + 4 + rng.below(10)) }
+        }
+        if rng.chance(2) {
+            driver.state.update { $0.partialUntilTick = max($0.partialUntilTick, tick + 4 + rng.below(10)) }
+        }
+        if rng.chance(3), let number = randomVisible() {
+            driver.state.update { $0.unreadableUntilTick[number] = tick + 4 + rng.below(12) }
+        }
+        if rng.chance(2), let pid = randomPID() {
+            verifier.state.update { $0.procs[pid]?.failNext += 1 }
+        }
+        if rng.chance(1) { judge.state.update { $0.failNext += 1 } }
+        if rng.chance(1) { judge.state.update { $0.droppedNext += 1 } }
+        if rng.chance(3), let number = randomVisible() {
+            let activities: [OwnerActivity] = [.pointerMoved, .buttonPressed, .focusInAlert]
+            driver.state.update { $0.activity[number] = activities[rng.below(3)] }
+            activityUntil[number] = tick + 4 + rng.below(16)
+        }
+        if rng.chance(1), let number = randomVisible() {
+            driver.state.update { state in
+                if var win = state.windows[number] {
+                    win.removed = true
+                    state.windows[number] = win
+                }
+            }
+        }
+        if rng.chance(2), let number = randomVisible() {
+            driver.state.update { state in
+                if var win = state.windows[number], !win.collapsed {
+                    win.collapsed = true
+                    state.windows[number] = win
+                }
+            }
+            detailsClosedUntil[number] = tick + 6 + rng.below(14)
+        }
+        if rng.chance(1), let pid = randomPID() { setExited(pid, true) }
+        if rng.chance(1), let pid = randomPID(), verifier.hasExited(pid: pid) {
+            relaunch(pid: pid, unreadable: rng.chance(50))
+        }
+        if rng.chance(1) {
+            let roll = rng.below(100)
+            let mode: SimDriver.Mode
+            if roll < 35 {
+                mode = .errorSaved
+            } else if roll < 50 {
+                mode = .landedNoRule
+            } else if roll < 65 {
+                mode = .closeStay
+            } else if roll < 80 {
+                mode = .errorNoRule
+            } else if roll < 90 {
+                mode = .conflictSave
+            } else {
+                mode = .errorSaved
+            }
+            driver.state.update { $0.nextMode = mode }
+            pressModeArmUntil = tick + 30
+        }
+        if rng.chance(1) {
+            driver.state.update { $0.nextSelectMode = rng.chance(70) ? .refused : .menuStuck }
+            pressModeArmUntil = max(pressModeArmUntil, tick + 30)
+        }
+        if rng.chance(1) {
+            driver.state.update { $0.nextDurationMode = .refused }
+            pressModeArmUntil = max(pressModeArmUntil, tick + 30)
+        }
+        if rng.chance(1) { driver.state.update { $0.nextOpenRefused += 2 } }
+        if rng.chance(2) { rules.state.update { $0.throwNext += 2 } }
+        if rng.chance(1) { injectOwnerDecision() }
+        if rng.chance(1) { injectOwnerRule() }
+        if rng.chance(1), let pid = randomPID() {
+            verifyDelayForPID[pid] = 20 + rng.below(40)
+        }
+        if rng.chance(1) { judgeDelayNext = 15 + rng.below(50) }
+        if rng.chance(1), let number = randomVisible(), rng.chance(30) {
+            _ = driver.state.update { $0.controlsDisabled.insert(number) }
+        }
+
+        syncDesiredStates()
+        expireWorldEpisodes()
+    }
+
+    private func quietMaintenance() {
+        if !quietSetupDone {
+            quietSetupDone = true
+            randomLockUntil = 0
+            lockFlipUntilTick = 0
+            switchOffUntil = 0
+            policyBrokenUntil = 0
+            flipFrom = -1
+            flipUntil = -1
+            activityUntil = [:]
+            detailsClosedUntil = [:]
+            driver.state.update { state in
+                state.emptyUntilTick = -1
+                state.partialUntilTick = -1
+                state.permittedUntilTick = -1
+                state.unreadableUntilTick = [:]
+                state.activity = [:]
+                state.nextMode = .landed
+                state.nextSelectMode = .normal
+                state.nextDurationMode = .normal
+                state.nextOpenRefused = 0
+                for number in state.order {
+                    if var win = state.windows[number] {
+                        win.collapsed = false
+                        state.windows[number] = win
+                    }
+                }
+            }
+            rules.state.update { $0.throwNext = 0 }
+            rules.remove(uuids: faultRuleUUIDs)
+            faultRuleUUIDs.removeAll()
+            judge.state.update {
+                $0.failNext = 0
+                $0.droppedNext = 0
+            }
+            verifier.state.update { state in
+                for pid in state.procs.keys { state.procs[pid]?.failNext = 0 }
+            }
+            verifyDelayForPID = [:]
+            judgeDelayNext = nil
+        }
+        if cachedStopReason != nil, pendingPress == nil {
+            _ = try? journalFile.removeStop()
+            cachedStopReason = nil
+        }
+        syncDesiredStates()
+    }
+
+    // MARK: - Ticks and the run
+
+    private func deliverDuePendings() async {
+        var rounds = 0
+        while let index = pending.firstIndex(where: { $0.due <= tickIndex }) {
+            rounds += 1
+            if rounds > 10_000 {
+                Issue.record("seed \(seed) tick \(tickIndex): pending delivery runaway")
+                return
+            }
+            let item = pending.remove(at: index)
+            switch item.kind {
+            case .verify(let ticket, let outcome): deliver(.verified(ticket, outcome))
+            case .judge(let ticket, let outcomes): deliver(.judged(ticket, outcomes))
+            case .lookUp(let ticket, let result): deliver(.namesResolved(ticket, result))
+            }
+            await drain()
+        }
+    }
+
+    private func tickOnce() async {
+        tickIndex += 1
+        now = now.advanced(by: .milliseconds(500))
+        clock.advance(by: .milliseconds(500))
+        driver.tickNow.update { $0 = tickIndex }
+        if tickIndex <= 240 {
+            await injectFaults()
+        } else {
+            quietMaintenance()
+        }
+        promote()
+        await executeDuePresses()
+        pollExternal()
+        await drain()
+        await deliverDuePendings()
+        await executeDuePresses()
+        deliver(.tick)
+        await drain()
+        await executeDuePresses()
+        promote()
+    }
+
+    private func isTerminal(quietTicks: Int) -> Bool {
+        guard quietTicks >= 170, pending.isEmpty, pendingPress == nil, outstandingPress == nil,
+            activeWatches.isEmpty, cachedStopReason == nil
+        else { return false }
+        guard book.alerts.allSatisfy({ $0.standing != .open }) else { return false }
+        var intent: PressIntent?
+        do { intent = try journalFile.load().intent } catch { intent = nil }
+        return intent == nil
+    }
+
+    func run() async {
+        await restartListener()
+        for _ in 1...240 { await tickOnce() }
+        var quiet = 0
+        var settled = 0
+        while quiet < 1600 {
+            await tickOnce()
+            quiet += 1
+            if isTerminal(quietTicks: quiet) {
+                settled += 1
+                if settled >= 5 { break }
+            } else {
+                settled = 0
+            }
+        }
+        #expect(
+            settled >= 5,
+            """
+            seed \(seed) did not settle: quiet \(quiet), open \
+            \(book.alerts.filter { $0.standing == .open }.count), watches \(activeWatches), \
+            pending \(pending.count), press pending \(pendingPress != nil), \
+            stop \(cachedStopReason ?? "nil")
+            """)
+        assertFinals()
+    }
+
+    private func logLines() -> [LogRecord] {
+        guard let data = try? Data(contentsOf: paths.decisionLog),
+            let text = String(data: data, encoding: .utf8)
+        else { return [] }
+        return text.split(separator: "\n").compactMap {
+            try? JSONDecoder().decode(LogRecord.self, from: Data($0.utf8))
+        }
+    }
+
+    private func assertFinals() {
+        let alerts = book.alerts
+        #expect(
+            alerts.allSatisfy { $0.standing != .open },
+            "seed \(seed): alerts still open at the end: \(alerts.filter { $0.standing == .open })")
+        for alert in alerts {
+            if case .left = alert.standing {
+                #expect(!alert.reason.isEmpty, "seed \(seed): left alert without a reason \(alert.id)")
+            }
+        }
+        let performed = driver.state.value.performed
+        var byID: [AlertID: Int] = [:]
+        for press in performed {
+            byID[press.alert, default: 0] += 1
+            #expect(byID[press.alert] == 1, "seed \(seed): two presses on one alert \(press.alert)")
+            #expect(press.operation != nil, "seed \(seed): press without a journal operation")
+            #expect(
+                !changedAlertIDs.contains(press.alert),
+                "seed \(seed): alert pressed after its process identity changed (F12)")
+            if press.exitedAtPress {
+                #expect(
+                    press.action == .block && press.duration == .once,
+                    "seed \(seed): ended program pressed other than Block+Once")
+                #expect(
+                    !press.scopeChangedDuringPress,
+                    "seed \(seed): ended close changed the scope")
+            }
+            if press.duration != .once {
+                #expect(
+                    press.scope == .remoteEndpoint,
+                    "seed \(seed): rule-saving press without Remote Endpoint scope")
+            }
+        }
+        for alert in cbaCounts.keys {
+            #expect(byID[alert] == nil, "seed \(seed): pressed alert also closed_before_answered")
+        }
+        let pressOutcomeOps = Set(
+            recordsHistory.compactMap { record -> String? in
+                switch record.outcome {
+                case .pressed, .closedEnded, .unconfirmed, .conflict: return record.operation
+                default: return nil
+                }
+            })
+        let performedOps = Set(performed.compactMap(\.operation))
+        let recoveredOps = Set(recoveredCompleted.map(\.operation))
+        #expect(
+            performedOps == pressOutcomeOps.union(recoveredOps).union(killedOps),
+            """
+            seed \(seed): performed \(performedOps) but accounted \
+            \(pressOutcomeOps.union(recoveredOps).union(killedOps))
+            """)
+        #expect(pressOutcomeOps.isDisjoint(with: recoveredOps), "seed \(seed): press recorded twice")
+        let savedUUIDs = Set(performed.compactMap(\.savedRuleUUID))
+        let entries = (try? ledger.entries(verdict: nil, limit: Int.max)) ?? []
+        #expect(
+            entries.filter(\.applied).allSatisfy { savedUUIDs.contains($0.rule.uuid) },
+            "seed \(seed): applied ledger entry without a saved rule from a press")
+        let pressedRecords = recordsHistory.count {
+            if case .pressed = $0.outcome { return true }
+            return false
+        }
+        let allowBlockLines =
+            logLines().filter { $0.verdict == .allow || $0.verdict == .block }.count
+        #expect(
+            allowBlockLines == pressedRecords + recoveredCompleted.count,
+            "seed \(seed): \(allowBlockLines) allow/block log lines for \(pressedRecords) confirmed records")
+        var intent: PressIntent?
+        do { intent = try journalFile.load().intent } catch { intent = nil }
+        #expect(intent == nil, "seed \(seed): journal intent left at the end")
+        #expect(cachedStopReason == nil, "seed \(seed): still stopped at the end")
+        for number in visibleNumbers() {
+            let present = driver.state.value.windows.filter { !$0.value.removed && $0.key == number }
+            guard !present.isEmpty else { continue }
+            #expect(
+                alerts.contains { $0.id.window.number == number },
+                "seed \(seed): visible window \(number) has no alert in the book")
+        }
+    }
+}
+
+@Suite struct SimulationTests {
+    @Test(arguments: Array(1...200))
+    func simulation(seed: Int) async throws {
+        let run = try SimRun(seed: UInt64(seed))
+        await run.run()
+    }
+}
