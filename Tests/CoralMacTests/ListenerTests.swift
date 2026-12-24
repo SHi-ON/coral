@@ -245,6 +245,39 @@ import Testing
         }
     }
 
+    /// A journal that can park a press inside its step-1 load, so a test can look at
+    /// what else touches the journal while that press is in flight. While armed, every
+    /// stop-record read is counted: the test arms it just before the switch flip whose
+    /// delivery spawns the press, so any counted read came from that flip's poll —
+    /// after the delivery, while the press belongs to the journal alone.
+    private final class GatedJournal: Journal, @unchecked Sendable {
+        let fake: FakeJournal
+        let armed = Locked(false)
+        let loadEntered = Locked(false)
+        let releaseGate = DispatchSemaphore(value: 0)
+        let stopCallsWhileArmed = Locked(0)
+
+        init(fake: FakeJournal) { self.fake = fake }
+
+        func load() throws -> JournalState {
+            if armed.value {
+                loadEntered.update { $0 = true }
+                _ = releaseGate.wait(timeout: .now() + 30)
+            }
+            return try fake.load()
+        }
+
+        func save(_ state: JournalState) throws { try fake.save(state) }
+
+        func stopRecord() throws -> StopRecord? {
+            if armed.value { stopCallsWhileArmed.update { $0 += 1 } }
+            return try fake.stopRecord()
+        }
+
+        func saveStop(_ record: StopRecord) throws { try fake.saveStop(record) }
+        func removeStop() throws { try fake.removeStop() }
+    }
+
     /// Test-only: every member is a thread-safe fake or an immutable value.
     private final class Harness: @unchecked Sendable {
         let clock = FakeClock()
@@ -254,6 +287,7 @@ import Testing
         let windows: LiveWindows
         var windowsOverride: (any WindowDriver)?
         var ledgerOverride: (any LedgerStore)?
+        var journalOverride: GatedJournal?
         let verifier: FakeProgramVerifier
         let rules: FakeRulesSource
         let judge: FakeJudge
@@ -338,7 +372,8 @@ import Testing
                 judgeShutdown: { shutdowns.update { $0 += 1 } },
                 judgeSettingsKey: ("/opt/tools/bin/omp", "@judge", 20),
                 makeJudge: { _ in (judge, { shutdowns.update { $0 += 1 } }) },
-                resolver: resolver, ledger: ledgerOverride ?? ledger, journal: journal,
+                resolver: resolver, ledger: ledgerOverride ?? ledger,
+                journal: journalOverride ?? journal,
                 notifier: notifier,
                 session: session, clock: clock, wall: clock.wall,
                 decisionLog: DecisionLog(url: paths.decisionLog),
@@ -821,6 +856,36 @@ import Testing
         #expect((try? Data(contentsOf: h.paths.status)) == statusBefore, "nothing else written")
         #expect((try? Data(contentsOf: h.paths.decisionLog)) == logBefore, "no record written")
         #expect(h.presses.count == 1)
+    }
+
+    @Test("S7: a press spawned by the switch delivery owns the journal until it finishes")
+    func switchDeliveryPressOwnsJournal() async {
+        let h = Harness(switchOn: false)
+        let gated = GatedJournal(fake: h.journal)
+        h.journalOverride = gated
+        let snap = h.snapshot(number: 1, pid: 2001)
+        h.addWindow(snap)
+        h.verifyOK(pid: 2001)
+        h.verifier.state.update { $0.exited.insert(2001) }
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        // Let the ended proof accumulate while switched off; the close waits for the switch.
+        await h.step(seconds: 76)
+        gated.armed.update { $0 = true }
+        h.ledger.state.update { $0.on = true }
+        // The switch delivery spawns the ended close inside its own drain; the press
+        // parks at its step-1 journal load, in flight.
+        await h.stepUntil({ gated.loadEntered.value }, seconds: 30)
+        await h.step(seconds: 2)
+        #expect(
+            gated.stopCallsWhileArmed.value == 0,
+            "pollExternal must not touch the journal after a delivery that spawned a press")
+        gated.armed.update { $0 = false }
+        gated.releaseGate.signal()
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 300)
+        #expect(h.presses == [.press(.block, snap.id.window)])
+        await h.stop(listener, run)
     }
 
     // MARK: - Watchdog progress (S5)

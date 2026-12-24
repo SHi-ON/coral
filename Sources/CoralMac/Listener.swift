@@ -350,6 +350,9 @@ public actor Listener {
             lastSwitch = on
             await deliver(.switchChanged(on: on))
         }
+        // That delivery may have spawned a press (its drain runs the book's effects);
+        // the journal belongs to the press until it finishes.
+        if pressInFlight { return }
         if signatureRefused {
             if lastStop != Self.signatureRefusedReason {
                 lastStop = Self.signatureRefusedReason
