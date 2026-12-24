@@ -836,9 +836,8 @@ private final class SimRun: @unchecked Sendable {
         Press(
             windows: driver, verifier: verifier, rules: rules, ledger: ledger, journal: journalFile,
             session: session, clock: clock, wall: clock.wall,
-            policyStatus: { [weak self] in
-                self?.policyStore.status ?? PolicyStatus(fingerprint: "")
-            },
+            policyData: { [weak self] in self?.policyBox.value.1 },
+            policyHome: "/Users/ada",
             makeOperation: { [opCounter] in
                 opCounter.update {
                     $0 += 1

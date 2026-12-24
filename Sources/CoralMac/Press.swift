@@ -75,7 +75,8 @@ public actor Press {
     private let session: any SessionState
     private let clock: any MonotonicClock
     private let wall: any WallClock
-    private let policyStatus: @Sendable () -> PolicyStatus
+    private let policyData: @Sendable () throws -> Data?
+    private let policyHome: String
     private let makeOperation: @Sendable () -> String
     private let pid: Int32
 
@@ -95,7 +96,8 @@ public actor Press {
         session: any SessionState,
         clock: any MonotonicClock,
         wall: any WallClock,
-        policyStatus: @escaping @Sendable () -> PolicyStatus,
+        policyData: @escaping @Sendable () throws -> Data?,
+        policyHome: String,
         makeOperation: @escaping @Sendable () -> String = { UUID().uuidString },
         pid: Int32 = ProcessInfo.processInfo.processIdentifier
     ) {
@@ -107,7 +109,8 @@ public actor Press {
         self.session = session
         self.clock = clock
         self.wall = wall
-        self.policyStatus = policyStatus
+        self.policyData = policyData
+        self.policyHome = policyHome
         self.makeOperation = makeOperation
         self.pid = pid
     }
@@ -281,6 +284,8 @@ public actor Press {
 
         // The last part has no await: inside the immediate transaction, the final guard, then AXPress.
         // A busy database defers the press; the unused intent goes again.
+        let policyData = self.policyData
+        let policyHome = self.policyHome
         let coralSavedIDs: Set<String>
         do {
             coralSavedIDs = try savedIDs()
@@ -293,7 +298,9 @@ public actor Press {
                 Self.finalSection(
                     locked: locked, context: context, windows: self.windows,
                     verifier: self.verifier, rulesSource: self.rulesSource, journal: self.journal,
-                    session: self.session, policyStatus: self.policyStatus, savedIDs: coralSavedIDs,
+                    session: self.session,
+                    policyLoader: { Self.freshPolicyStatus(policyData: policyData, home: policyHome) },
+                    savedIDs: coralSavedIDs,
                     now: self.wall.now)
             }
             guard let locked else {
@@ -559,8 +566,25 @@ public actor Press {
         return nil
     }
 
+    /// The guards read the policy file itself, synchronously: a press outlives every poll,
+    /// so a status cached at press start could still carry a superseded policy to the button.
+    /// A file that is missing, unreadable or broken loads as a problem and aborts the press.
+    static func freshPolicyStatus(policyData: () throws -> Data?, home: String) -> PolicyStatus {
+        var store = PolicyStore(home: home)
+        do {
+            if let data = try policyData() {
+                store.load(data)
+            } else {
+                store.fail("the policy file is missing")
+            }
+        } catch {
+            store.fail("\(error)")
+        }
+        return store.status
+    }
+
     private func policyAbort(_ ticket: Ticket) -> PressAbort? {
-        let status = policyStatus()
+        let status = Self.freshPolicyStatus(policyData: policyData, home: policyHome)
         if let problem = status.problem {
             return .changed("the policy does not load: \(problem)")
         }
@@ -618,14 +642,14 @@ public actor Press {
     private static func finalSection(
         locked: LockedLedger, context: Context, windows: any WindowDriver,
         verifier: any ProgramVerifier, rulesSource: any RulesSource, journal: any Journal,
-        session: any SessionState, policyStatus: @Sendable () -> PolicyStatus,
+        session: any SessionState, policyLoader: @Sendable () -> PolicyStatus,
         savedIDs: Set<String>, now: Date
     ) -> FinalOutcome {
         guard locked.isOn else { return .abort(.changed("switched off")) }
         if let abort = finalGuard(
             locked: locked, context: context, windows: windows, verifier: verifier,
             rulesSource: rulesSource, journal: journal, session: session,
-            policyStatus: policyStatus, savedIDs: savedIDs, now: now)
+            policyLoader: policyLoader, savedIDs: savedIDs, now: now)
         {
             return .abort(abort)
         }
@@ -637,7 +661,7 @@ public actor Press {
     private static func finalGuard(
         locked: LockedLedger, context: Context, windows: any WindowDriver,
         verifier: any ProgramVerifier, rulesSource: any RulesSource, journal: any Journal,
-        session: any SessionState, policyStatus: @Sendable () -> PolicyStatus,
+        session: any SessionState, policyLoader: @Sendable () -> PolicyStatus,
         savedIDs: Set<String>, now: Date
     ) -> PressAbort? {
         let snapshot = context.order.snapshot
@@ -647,7 +671,7 @@ public actor Press {
         {
             return abort
         }
-        let status = policyStatus()
+        let status = policyLoader()
         if let problem = status.problem {
             return .changed("the policy does not load: \(problem)")
         }

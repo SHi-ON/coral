@@ -10,6 +10,11 @@ import Testing
     private static let programPath = "/opt/invented/tool"
     private static let program = Program(
         key: "/opt/invented/tool", path: "/opt/invented/tool", name: "tool", signer: .unsigned)
+    /// Two invented policy files. Press reads the file itself at every guard, so the harness
+    /// hands it bytes and the ticket carries the fingerprint of the first one.
+    private static let policyV1 = Data("statement = \"invented one\"\non_undecided = \"leave\"\n".utf8)
+    private static let policyV2 = Data("statement = \"invented two\"\non_undecided = \"leave\"\n".utf8)
+    private static var policyFingerprint: String { Fingerprint.of(bytes: policyV1) }
 
     /// The window driver as the real one behaves: a successful scope or duration change is read back
     /// in the next reading. Hooks run before the fake answers, so a test can move the world between
@@ -94,6 +99,22 @@ import Testing
         }
     }
 
+    /// Wraps the fake verifier so a test can move the world during the step-7 re-check.
+    private final class HookVerifier: ProgramVerifier, @unchecked Sendable {
+        let fake: FakeProgramVerifier
+        var onVerify: (() -> Void)?
+
+        init(fake: FakeProgramVerifier) { self.fake = fake }
+
+        func verify(_ request: VerificationRequest) async -> VerificationOutcome {
+            onVerify?()
+            return await fake.verify(request)
+        }
+
+        func isUnchanged(_ program: VerifiedProgram) -> Bool { fake.isUnchanged(program) }
+        func hasExited(pid: Int32) -> Bool { fake.hasExited(pid: pid) }
+    }
+
     private final class HookLedger: LedgerStore, @unchecked Sendable {
         let fake: FakeLedgerStore
         var beforePressLock: (() -> Void)?
@@ -131,8 +152,9 @@ import Testing
         let ledgerFake: FakeLedgerStore
         let journal = FakeJournal(clock: FakeClock())
         let session = FakeSessionState(clock: FakeClock())
-        let policy = Locked<PolicyStatus>(PolicyStatus(fingerprint: "pol1"))
+        let policyFile = Locked<Data?>(PressTests.policyV1)
         let windows: HookWindows
+        let verifierHook: HookVerifier
         let ledger: HookLedger
         let operations = Locked(0)
         let press: Press
@@ -146,19 +168,20 @@ import Testing
             let windowsFake = self.windowsFake
             let ledgerFake = self.ledgerFake
             windows = HookWindows(fake: windowsFake)
+            verifierHook = HookVerifier(fake: verifier)
             ledger = HookLedger(fake: ledgerFake)
-            let policy = self.policy
+            let policyFile = self.policyFile
             let operations = self.operations
             let rules = self.rules
             let journal = self.journal
             let session = self.session
-            let verifier = self.verifier
+            let verifierHook = self.verifierHook
             let windowsAny = self.windows
             let ledgerAny = self.ledger
             press = Press(
-                windows: windowsAny, verifier: verifier, rules: rules, ledger: ledgerAny,
+                windows: windowsAny, verifier: verifierHook, rules: rules, ledger: ledgerAny,
                 journal: journal, session: session, clock: clock, wall: clock.wall,
-                policyStatus: { policy.value },
+                policyData: { policyFile.value }, policyHome: "/invented/home",
                 makeOperation: {
                     let next = operations.update { count in
                         count += 1
@@ -170,14 +193,14 @@ import Testing
         }
 
         /// A new press over the same fakes, as after a restart. The policy closure captures the
-        /// box, never the harness.
+        /// file store, never the harness.
         func restarted() -> Press {
-            let policy = self.policy
+            let policyFile = self.policyFile
             return Press(
-                windows: self.windows, verifier: self.verifier, rules: self.rules,
+                windows: self.windows, verifier: self.verifierHook, rules: self.rules,
                 ledger: self.ledger, journal: self.journal, session: self.session,
                 clock: self.clock, wall: self.clock.wall,
-                policyStatus: { policy.value }, pid: 999)
+                policyData: { policyFile.value }, policyHome: "/invented/home", pid: 999)
         }
 
         func snapshot(
@@ -206,7 +229,7 @@ import Testing
             let decision = Decision(
                 verdict: .allow, source: .policy, reason: "policy allows", duration: duration)
             return PressOrder(
-                ticket: Ticket(alert: snapshot.id, generation: 1, policy: "pol1"),
+                ticket: Ticket(alert: snapshot.id, generation: 1, policy: PressTests.policyFingerprint),
                 snapshot: snapshot, purpose: .answer(decision, verified(pid: snapshot.pid)))
         }
 
@@ -214,13 +237,13 @@ import Testing
             let decision = Decision(
                 verdict: .block, source: .policy, reason: "policy blocks", duration: duration)
             return PressOrder(
-                ticket: Ticket(alert: snapshot.id, generation: 1, policy: "pol1"),
+                ticket: Ticket(alert: snapshot.id, generation: 1, policy: PressTests.policyFingerprint),
                 snapshot: snapshot, purpose: .answer(decision, verified(pid: snapshot.pid)))
         }
 
         func close(_ snapshot: AlertSnapshot) -> PressOrder {
             PressOrder(
-                ticket: Ticket(alert: snapshot.id, generation: 1, policy: "pol1"),
+                ticket: Ticket(alert: snapshot.id, generation: 1, policy: PressTests.policyFingerprint),
                 snapshot: snapshot, purpose: .closeEnded)
         }
 
@@ -723,6 +746,62 @@ import Testing
         }
     }
 
+    @Test("B1: a policy edited at the transaction hook stops the press at the final guard")
+    func policyEditAtTransactionHook() async {
+        let h = Harness()
+        let snapshot = h.ready()
+        h.ledger.beforePressLock = { [weak h] in
+            h?.policyFile.update { $0 = PressTests.policyV2 }
+        }
+        let report = await h.press.press(h.allow(snapshot))
+        #expect(abort(report) == .changed("the policy changed"))
+        #expect(h.presses.isEmpty)
+        #expect(journalIsClean(h))
+    }
+
+    @Test("B1: a policy file that no longer loads at the final guard stops the press")
+    func policyBrokenAtTransactionHook() async {
+        let h = Harness()
+        let snapshot = h.ready()
+        h.ledger.beforePressLock = { [weak h] in
+            h?.policyFile.update { $0 = Data("not [ valid".utf8) }
+        }
+        let report = await h.press.press(h.allow(snapshot))
+        if case .changed(let why) = abort(report), why.hasPrefix("the policy does not load:") {
+            // expected
+        } else {
+            Issue.record("expected a policy-load abort, got \(String(describing: abort(report)))")
+        }
+        #expect(h.presses.isEmpty)
+        #expect(journalIsClean(h))
+    }
+
+    @Test("B1: a policy edited during the scope menu stops the press at the next guard")
+    func policyEditDuringScopeMenu() async {
+        let h = Harness()
+        let snapshot = h.ready()
+        h.windows.beforeSelectScope = { [weak h] in
+            h?.policyFile.update { $0 = PressTests.policyV2 }
+        }
+        let report = await h.press.press(h.allow(snapshot))
+        #expect(abort(report) == .changed("the policy changed"))
+        #expect(h.presses.isEmpty)
+        #expect(journalIsClean(h))
+    }
+
+    @Test("B1: a policy edited during the step-7 verification stops the press at the final guard")
+    func policyEditDuringStep7() async {
+        let h = Harness()
+        let snapshot = h.ready()
+        h.verifierHook.onVerify = { [weak h] in
+            h?.policyFile.update { $0 = PressTests.policyV2 }
+        }
+        let report = await h.press.press(h.allow(snapshot))
+        #expect(abort(report) == .changed("the policy changed"))
+        #expect(h.presses.isEmpty)
+        #expect(journalIsClean(h))
+    }
+
     @Test(
         "Injected at the start: LuLu, permission, lock, switch, stop, policy and program each stop it (P27)")
     func injectionsAtStart() async {
@@ -747,11 +826,12 @@ import Testing
                 { isChanged($0) }
             ),
             (
-                "policy broken", { h in h.policy.update { $0.problem = "invented broken policy" } },
+                "policy broken",
+                { h in h.policyFile.update { $0 = Data("not [ valid".utf8) } },
                 { isChanged($0) }
             ),
             (
-                "policy changed", { h in h.policy.update { $0.fingerprint = "pol2" } },
+                "policy changed", { h in h.policyFile.update { $0 = PressTests.policyV2 } },
                 { isChanged($0) }
             ),
             (
@@ -1163,11 +1243,11 @@ import Testing
         try file.save(JournalState(intent: intent))
         let bytes = try Data(contentsOf: paths.journal)
         try bytes.prefix(bytes.count / 2).write(to: paths.journal)
-        let policyBox = h.policy
+        let policyFile = h.policyFile
         let press = Press(
             windows: h.windows, verifier: h.verifier, rules: h.rules, ledger: h.ledger,
             journal: file, session: h.session, clock: h.clock, wall: h.clock.wall,
-            policyStatus: { policyBox.value }, pid: 999)
+            policyData: { policyFile.value }, policyHome: "/invented/home", pid: 999)
         let recovery = await press.recover()
         #expect(recovery.damaged != nil)
         #expect(recovery.stopReason == nil)

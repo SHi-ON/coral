@@ -102,7 +102,6 @@ public actor Listener {
     private let actingAllowed: Bool
 
     private let press: Press
-    private let policyBox: PolicyBox
     private var policyStore: PolicyStore
     private var judge: any Judge
     private var judgeShutdown: @Sendable () async -> Void
@@ -179,12 +178,11 @@ public actor Listener {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         pid: Int32 = ProcessInfo.processInfo.processIdentifier
     ) {
-        let box = PolicyBox(policyStore.status)
         let deps = SharedDeps(windows: windows, ledger: ledger, journal: journal)
         let press = Press(
             windows: deps.windows, verifier: verifier, rules: rules, ledger: deps.ledger,
             journal: deps.journal, session: session, clock: clock, wall: wall,
-            policyStatus: { box.value }, pid: pid)
+            policyData: policyData, policyHome: home, pid: pid)
         self.home = home
         self.statusURL = statusURL
         self.deps = deps
@@ -206,7 +204,6 @@ public actor Listener {
         self.policyStore = policyStore
         self.actingAllowed = actingAllowed
         self.press = press
-        self.policyBox = box
         self.checkCounts = {
             guard let system = verifier as? SystemProgramVerifier else { return (0, 0) }
             return (system.busyThreads, system.abandonedThreads)
@@ -393,7 +390,6 @@ public actor Listener {
         } catch {
             policyStore.fail("\(error)")
         }
-        policyBox.set(policyStore.status)
         if let acting = policyStore.actingPolicy, Self.judgeKey(of: acting.judge) != judgeSettingsKey {
             let previous = judgeShutdown
             let (next, shutdown) = makeJudge(acting.judge)
@@ -846,26 +842,6 @@ private final class SharedDeps: @unchecked Sendable {
         self.windows = windows
         self.ledger = ledger
         self.journal = journal
-    }
-}
-
-/// The policy status as Press reads it, updated by the listener on every load.
-private final class PolicyBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: PolicyStatus
-
-    init(_ status: PolicyStatus) { stored = status }
-
-    var value: PolicyStatus {
-        lock.lock()
-        defer { lock.unlock() }
-        return stored
-    }
-
-    func set(_ status: PolicyStatus) {
-        lock.lock()
-        stored = status
-        lock.unlock()
     }
 }
 
