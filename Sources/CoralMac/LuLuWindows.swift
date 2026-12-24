@@ -160,7 +160,11 @@ public final class LuLuWindows: WindowDriver {
             kept[token.number] = Bound(token: token, window: node, app: app)
             tokens.append(token)
         }
-        bound = kept
+        // A window missing from one complete list keeps its bound token for this LuLu
+        // process: dropping it would rebirth the number when the window returns, and a
+        // pressed alert could then be pressed twice under a fresh identity. Entries go
+        // only on an invalid read (in `read`) or a LuLu change (above).
+        bound = bound.merging(kept) { _, new in new }
         // Start at another window each round, so no window is always read last.
         let ordered: [WindowToken]
         if tokens.isEmpty {
@@ -234,7 +238,11 @@ public final class LuLuWindows: WindowDriver {
             try walk(boundWindow.window, [boundWindow.app], 0)
         } catch let error as WalkError {
             switch error {
-            case .invalid: return .invalid
+            case .invalid:
+                // The one prune besides a LuLu change: the element itself is gone.
+                bound.removeValue(forKey: window.number)
+                lastReading.removeValue(forKey: window.number)
+                return .invalid
             case .unreadable(let reason): return .reading(.unreadable(window, reason))
             }
         } catch {

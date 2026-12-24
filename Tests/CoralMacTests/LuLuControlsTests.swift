@@ -618,6 +618,35 @@ import Testing
         #expect(failing.window.log.count("press:allow") == 1)
     }
 
+    @Test("S1: a window absent from one list and returned keeps its token, so it is never pressed twice")
+    func tokenRebirthRefused() {
+        let harness = Harness(FakeWindow(scope: "Remote Endpoint"))
+        guard let (token, _) = harness.boundFull() else {
+            Issue.record("no full reading")
+            return
+        }
+        #expect(harness.driver.press(.allow, in: token) == .performed(error: nil))
+        // A complete list transiently omits the still-closing window.
+        harness.app.listedWindows = []
+        guard case .success(let empty) = harness.driver.list(), empty.windows.isEmpty else {
+            Issue.record("expected a complete empty list")
+            return
+        }
+        // The window returns. It keeps its token (and with it the pressed mark), and a
+        // second press is refused instead of landing as a fresh alert.
+        harness.app.listedWindows = [harness.window.root]
+        guard let returned = harness.token() else {
+            Issue.record("the window did not return")
+            return
+        }
+        _ = harness.full(returned)
+        #expect(returned == token)
+        #expect(
+            harness.driver.press(.allow, in: returned)
+                == .notPerformed("this window was already pressed"))
+        #expect(harness.window.log.count("press:allow") == 1)
+    }
+
     @Test("An element going invalid mid-operation refuses without pressing a button")
     func invalidMidOperation() {
         let window = FakeWindow()
