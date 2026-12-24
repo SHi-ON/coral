@@ -644,6 +644,9 @@ import Testing
             Decide.SavedScores(scores: Self.high, basis: "other", decided: Self.now, applied: true),
             Decide.SavedScores(scores: Self.high, basis: basis, decided: Self.now, applied: false),
             Decide.SavedScores(
+                scores: Self.high, basis: basis, decided: Self.now.addingTimeInterval(400 * 86_400),
+                applied: true),
+            Decide.SavedScores(
                 scores: Scores(telemetry: 2, forbidden: 0, expected: 0, known: 0), basis: basis,
                 decided: Self.now, applied: true),
         ]

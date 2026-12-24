@@ -290,7 +290,7 @@ public enum Decide {
 
         let basis = basis(policy: policy, about: about)
         if let saved = context.saved, saved.applied, saved.basis == basis, valid(saved.scores),
-            context.now.timeIntervalSince(saved.decided) < 23 * 3600
+            saved.decided <= context.now, context.now.timeIntervalSince(saved.decided) < 23 * 3600
         {
             return fromScores(
                 saved.scores, host: host, program: input.program, policy: policy, basis: basis)
