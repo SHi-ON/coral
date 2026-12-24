@@ -242,11 +242,12 @@ public enum CoralStatus {
         report.watchdogLastTime = status.watchdogLastTime.map(unixDate)
         report.openAlerts = status.openAlerts.map { alert in
             CoralStatusReport.OpenAlert(
-                host: alert.host, program: alert.program, reason: alert.reason,
+                host: DisplayText.clean(alert.host), program: DisplayText.clean(alert.program),
+                reason: DisplayText.clean(alert.reason),
                 since: unixDate(alert.since),
                 ageSeconds: max(0, Int(now.timeIntervalSince1970) - alert.since))
         }
-        report.unclearTwins = status.openAlerts.count { $0.reason == LeftReason.unclearTwin.text }
+        report.unclearTwins = report.openAlerts.count { $0.reason == LeftReason.unclearTwin.text }
     }
 
     private static func gatherStopAndJournal(

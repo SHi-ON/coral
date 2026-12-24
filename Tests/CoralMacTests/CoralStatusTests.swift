@@ -224,6 +224,35 @@ import Testing
         #expect(object["unclear_twins"] as? Int == 1)
     }
 
+    @Test("open alert text from a crafted status file is cleaned before it is shown")
+    func craftedStatusAlertTextIsCleaned() async throws {
+        let scratch = try Scratch()
+        try scratch.writePolicy("")
+        let escape = "\u{1B}[31m"
+        let object: [String: Any] = [
+            "pid": 4242,
+            "ts": Int(Self.now.timeIntervalSince1970) - 5,
+            "permission": "granted",
+            "open_alerts": [
+                [
+                    "host": "a\(escape).example", "program": "p\(escape)RED",
+                    "since": Int(Self.now.timeIntervalSince1970) - 300,
+                    "reason": "r\(escape)ED",
+                ]
+            ],
+        ]
+        try FileManager.default.createDirectory(
+            at: scratch.paths.data, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: object).write(to: scratch.paths.status)
+        let report = await gather(scratch: scratch, sources: sources(scratch: scratch))
+        #expect(report.openAlerts.first?.host == "a.example")
+        #expect(report.openAlerts.first?.program == "pRED")
+        #expect(report.openAlerts.first?.reason == "rED")
+        let text = text(report)
+        #expect(!text.contains("\u{1B}"))
+        #expect(text.contains("pRED"))
+    }
+
     @Test("allow_all gets the status words and a warning")
     func allowAllWarns() async throws {
         let scratch = try Scratch()
