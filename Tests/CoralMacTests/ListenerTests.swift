@@ -804,7 +804,13 @@ import Testing
         let statusBefore = try? Data(contentsOf: h.paths.status)
         let logBefore = try? Data(contentsOf: h.paths.decisionLog)
         let shutdownsBefore = h.shutdowns.value
+        // Both sleepers are registered: the listener loop's and the press confirmation's.
+        await h.clock.waitForSleepers(2)
         let term = Task { await listener.terminate() }
+        // terminate() ends the listener and only then cancels the loop; the loop's sleeper
+        // leaving is the deterministic sign it has begun. Until then the press cannot be
+        // confirmed, because the rule has not appeared and the clock is frozen.
+        await h.clock.waitForSleepersAtMost(1)
         // The press is unconfirmed; let LuLu's rule appear, then let time pass.
         h.rules.state.update { $0.append(h.savedRule(for: snap, action: .allow)) }
         h.clock.advance(by: .seconds(1))
