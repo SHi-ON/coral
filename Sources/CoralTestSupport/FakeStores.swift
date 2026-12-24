@@ -128,7 +128,7 @@ public final class FakeLedgerStore: LedgerStore, Sendable {
             else { return nil }
             return OwnerChoice(
                 key: entry.rule.key, path: entry.rule.path, host: entry.rule.host, port: entry.rule.port,
-                action: action)
+                action: action, expiration: entry.rule.expiration)
         }
     }
 }

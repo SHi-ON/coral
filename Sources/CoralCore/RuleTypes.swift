@@ -59,12 +59,17 @@ public struct OwnerChoice: Hashable, Sendable {
     /// A number or `*`.
     public var port: String
     public var action: RuleAction
+    /// Unix seconds; nil if the decision does not expire.
+    public var expiration: Int?
 
-    public init(key: String, path: String, host: String, port: String, action: RuleAction) {
+    public init(
+        key: String, path: String, host: String, port: String, action: RuleAction, expiration: Int? = nil
+    ) {
         self.key = key
         self.path = path
         self.host = host
         self.port = port
         self.action = action
+        self.expiration = expiration
     }
 }
