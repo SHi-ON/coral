@@ -18,6 +18,7 @@ import Testing
     @Test(arguments: [
         "", "10.1", "1", "0x7f.0.0.1", "010.0.0.1", "192.0.2.256", "192.0.2.+1", "192.0.2.1.", "192.0.2.1:",
         " 192.0.2.1", "::ffff:010.0.0.1", "fe80::1%en0", "2001:db8::1\0", "2001:db8::::", "example.com",
+        ":::", "::::",
     ])
     func refused(text: String) {
         #expect(IPAddress(text) == nil)

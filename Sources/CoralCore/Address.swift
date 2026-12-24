@@ -6,12 +6,13 @@ public struct IPAddress: Hashable, Sendable, CustomStringConvertible {
     public let bytes: [UInt8]
 
     /// nil unless the whole text is one address. IPv4 is four decimal parts without leading zeros, also
-    /// inside IPv6. Zone ids are refused. LuLu's IPv6 text may carry one stray trailing colon.
+    /// inside IPv6. Zone ids are refused. LuLu's IPv6 text may carry one stray trailing colon, but an
+    /// all-colons text longer than `::` is not an address.
     public init?(_ text: some StringProtocol) {
         let text = String(text)
         if let bytes = Self.parse(text) {
             self.bytes = bytes
-        } else if text.hasSuffix(":"), text.dropLast().contains(":"),
+        } else if text.hasSuffix(":"), !text.allSatisfy({ $0 == ":" }), text.dropLast().contains(":"),
             let bytes = Self.parse(String(text.dropLast()))
         {
             self.bytes = bytes
