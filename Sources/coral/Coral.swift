@@ -11,7 +11,8 @@ struct Coral: AsyncParsableCommand {
         version: "coral \(CoralVersion.current)",
         subcommands: [
             InstallCommand.self, UninstallCommand.self, Log.self, Allow.self, Block.self, Undo.self,
-            Judge.self, Rules.self, StatusCommand.self, DoctorCommand.self,
+            Judge.self, Rules.self, StatusCommand.self, DoctorCommand.self, Listen.self,
+            Permission.self, Notify.self,
         ])
 }
 

@@ -440,6 +440,7 @@ Commands: `listen [on|off|check]`, `permission`, `notify on|status`, `status [--
 - `listen`: runs the listener (normally started by macOS).
 - `listen on`: sets the switch, removes `paused`, deletes `listen-stopped.json`, prints `listen acting: on`. It does not touch the journal: an open intent is still worked off and can stop Coral again, and a damaged journal keeps Coral stopped.
 - `listen off`: clears the switch, prints `listen acting: off, log-only`. It cannot complete between the last look and a press (`spec-live.md` §6). Neither command edits the policy.
+- Both `listen on` and `listen off` still set the switch when the journal is damaged or holds an unresolved intent, and print one warning line naming the journal file and saying Coral stays stopped until it is settled. Neither command changes the journal file.
 - `listen check`: read only; never prompts, presses or opens details. For each LuLu window it prints whether LuLu verified, the parsed fields or `details closed` or why it is unreadable, the program check with its stage, and what Coral would do. Ends with `check changed nothing in the window`. Exit 0.
 - `permission`: the only command that may prompt. It asks for access to LuLu only. On a macOS without per-app access it refuses (`this macOS version has no LuLu-only access option; Coral refuses to act rather than ask for broad access`). It prints where to grant it: System Settings > Privacy & Security > System & App Protection Override.
 
