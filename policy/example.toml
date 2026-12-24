@@ -1,0 +1,37 @@
+# Example Coral policy. Copy this file to ~/.config/coral/policy.toml and edit it.
+# Coral never overwrites your policy file.
+#
+# Coral starts switched off after install. This file has no "listen" switch;
+# turning Coral on and off is done with the commands `coral listen on` and
+# `coral listen off`. A new installation starts off.
+
+# Your plain words for the judge. This statement is sent to the judge with
+# every case it is asked about. Write what you want allowed and what you
+# want blocked.
+statement = "Allow what a program needs. Do not allow telemetry."
+
+# What to do when neither the policy nor the judge gives a clear answer:
+#   "leave"     press nothing and leave the alert open for you
+#   "allow_all" press Allow for a limited time instead (see SECURITY.md
+#               for what that means, including judge failures)
+# "leave" is the default. Older values such as "block" and "allow" are
+# refused.
+on_undecided = "leave"
+
+# Block telemetry for every program. This matches by host, whatever program
+# is asking.
+[[block]]
+reason = "telemetry"
+hosts = ["metrics.example.com", "telemetry.example.com"]
+
+# Allow one made-up program to reach one host. The program is named by path
+# and by signer, and require_signer = true holds both to be true. Replace
+# the path and the signer with your own program's values. A path on its own
+# does not allow a signed program that merely lies at that path.
+[[allow]]
+reason = "ExampleApp may reach its files host"
+programs = ["/Applications/ExampleApp.app"]
+signer = "EXMPL12345"
+require_signer = true
+hosts = ["files.example.com"]
+ports = ["443"]
