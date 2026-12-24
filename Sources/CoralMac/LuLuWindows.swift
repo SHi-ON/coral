@@ -32,11 +32,13 @@ protocol AXSource {
     func alertOnScreen(pid: Int32) -> Bool
 }
 
-/// LuLu's windows, reading only. Used by one listener only; calls block and no element leaves it.
+/// LuLu's windows. Used by one listener only; calls block and no element leaves it.
 ///
 /// Permission is for LuLu only and is checked fresh at every use, never remembered. Listing comes
 /// first; each window is then read on its own, so other work fits between reads. A token stays bound
 /// to its element and to one LuLu process: a new LuLu process makes every old token invalid.
+/// Changing a window is in `LuLuControls.swift`: each change re-reads the bound window and compares
+/// it with the last reading cached for its token.
 public final class LuLuWindows: WindowDriver {
     static let bundleIdentifier = "com.objective-see.lulu.app"
     static let maxDepth = 24
@@ -44,7 +46,7 @@ public final class LuLuWindows: WindowDriver {
     static let maxChildren = 512
     static let windowLimit: Duration = .milliseconds(900)
 
-    private struct Bound {
+    struct Bound {
         var token: WindowToken
         var window: any AXNode
         var app: any AXNode
@@ -55,21 +57,47 @@ public final class LuLuWindows: WindowDriver {
         case unreadable(String)
     }
 
-    private let source: any AXSource
-    private let clock: any MonotonicClock
-    private var bound: [UInt64: Bound] = [:]
-    private var current: ProcessIdentity?
+    let source: any AXSource
+    let clock: any MonotonicClock
+    let ownerInput: any OwnerInputSource
+    let luluIsVerified: (Int32) -> Bool
+    let wait: (Duration) -> Void
+    var bound: [UInt64: Bound] = [:]
+    var current: ProcessIdentity?
+    var lastReading: [UInt64: WindowReading] = [:]
+    var pressedNumbers: Set<UInt64> = []
+    var pointerTracks: [UInt64: PointerTrack] = [:]
+    var lastButtonDownAt: Instant?
     private var nextNumber: UInt64 = 1
     private var round = 0
 
-    public init(clock: any MonotonicClock) {
-        self.clock = clock
-        source = RealAXSource()
+    static let realWait: @Sendable (Duration) -> Void = {
+        Thread.sleep(forTimeInterval: $0 / .seconds(1))
     }
 
-    init(clock: any MonotonicClock, source: any AXSource) {
+    public convenience init(clock: any MonotonicClock) {
+        let verifier = SystemProgramVerifier()
+        self.init(
+            clock: clock, source: RealAXSource(), ownerInput: RealOwnerInputSource(),
+            luluIsVerified: { verifier.isVerifiedLuLu(pid: $0) }, wait: Self.realWait)
+    }
+
+    convenience init(clock: any MonotonicClock, source: any AXSource) {
+        let verifier = SystemProgramVerifier()
+        self.init(
+            clock: clock, source: source, ownerInput: RealOwnerInputSource(),
+            luluIsVerified: { verifier.isVerifiedLuLu(pid: $0) }, wait: Self.realWait)
+    }
+
+    init(
+        clock: any MonotonicClock, source: any AXSource, ownerInput: any OwnerInputSource,
+        luluIsVerified: @escaping (Int32) -> Bool, wait: @escaping (Duration) -> Void
+    ) {
         self.clock = clock
         self.source = source
+        self.ownerInput = ownerInput
+        self.luluIsVerified = luluIsVerified
+        self.wait = wait
     }
 
     public func isPermitted() -> Bool {
@@ -84,11 +112,13 @@ public final class LuLuWindows: WindowDriver {
         guard isPermitted() else { return .failure(.noPermission) }
         guard let lulu = source.luluIdentity() else {
             bound.removeAll()
+            lastReading.removeAll()
             current = nil
             return .failure(.noLuLu)
         }
         if current != lulu {
             bound.removeAll()
+            lastReading.removeAll()
             current = lulu
         }
         guard let app = source.application(pid: lulu.pid) else {
@@ -151,6 +181,7 @@ public final class LuLuWindows: WindowDriver {
         guard isPermitted() else { return .reading(.unreadable(window, "no permission for LuLu")) }
         guard current == window.lulu, source.luluIdentity() == window.lulu else {
             bound.removeAll()
+            lastReading.removeAll()
             current = nil
             return .invalid
         }
@@ -209,39 +240,18 @@ public final class LuLuWindows: WindowDriver {
         } catch {
             return .reading(.unreadable(window, "the window could not be read"))
         }
-        return .reading(AlertParser.read(window, title: windowTitle, elements: elements))
+        let reading = AlertParser.read(window, title: windowTitle, elements: elements)
+        if case .full = reading {
+            lastReading[window.number] = reading
+        } else if case .collapsed = reading {
+            lastReading[window.number] = reading
+        }
+        return .reading(reading)
     }
 
     /// The same LuLu process, by pid and start time. A new process, or none, is a change.
     public func isUnchanged(lulu: ProcessIdentity) -> Bool {
         source.luluIdentity() == lulu
-    }
-
-    /// Pointer and click state are not read here. Unknown counts as busy, so nothing is pressed on it.
-    public func ownerActivity(_ window: WindowToken) -> OwnerActivity? {
-        .buttonPressed
-    }
-
-    public func openDetails(_ window: WindowToken) -> ControlResult {
-        .refused("changing windows is not available when reading")
-    }
-
-    public func selectRemoteEndpoint(_ window: WindowToken) -> ControlResult {
-        .refused("changing windows is not available when reading")
-    }
-
-    public func setDuration(_ duration: RuleDuration, in window: WindowToken) -> ControlResult {
-        .refused("changing windows is not available when reading")
-    }
-
-    public func putBack(
-        _ original: ShownDuration, ifStill ours: RuleDuration, in window: WindowToken
-    ) -> ControlResult {
-        .refused("changing windows is not available when reading")
-    }
-
-    public func press(_ action: RuleAction, in window: WindowToken) -> PressAttempt {
-        .notPerformed("changing windows is not available when reading")
     }
 
     private static func listFailure(_ failure: AXFailure) -> WindowsUnavailable {
@@ -341,7 +351,7 @@ struct RealAXSource: AXSource {
 }
 
 final class RealAXNode: AXNode {
-    private let element: AXUIElement
+    let element: AXUIElement
 
     init(_ element: AXUIElement) {
         self.element = element
@@ -409,7 +419,7 @@ final class RealAXNode: AXNode {
         }
     }
 
-    private func copy(_ attribute: String) -> Result<CFTypeRef?, AXFailure> {
+    func copy(_ attribute: String) -> Result<CFTypeRef?, AXFailure> {
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         switch error {
