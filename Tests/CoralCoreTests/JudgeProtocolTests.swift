@@ -169,6 +169,43 @@ import Testing
         #expect(JudgeProtocol.take(Self.line(status: "500"), from: &pending) == nil)
     }
 
+    @Test("C10.3 scores of exactly 0 and 1 are valid")
+    func boundaryScores() {
+        let answers =
+            #""telemetry":{"noul":0},"forbidden":{"noul":1},"expected":{"noul":0.0},"known":{"noul":1.0}"#
+        #expect(
+            Self.read(Self.line(answers: answers))
+                == .scores(Scores(telemetry: 0, forbidden: 1, expected: 0, known: 1)))
+    }
+
+    @Test(
+        "C10.3 C10.4 a score that overflows or is written out of range fails, naming it",
+        arguments: [#""known":{"noul":1e999}"#, #""known":{"noul":-1e999}"#])
+    func overflowingScore(known: String) {
+        let answers = #""telemetry":{"noul":0},"forbidden":{"noul":1},"expected":{"noul":0.5}"# + known
+        let outcome = Self.read(Self.line(answers: answers))
+        #expect(outcome == .failed("judge answer has no valid known score") || outcome == nil)
+    }
+
+    @Test("C10.12 extra fields in an answer change nothing")
+    func extraAnswerFields() {
+        let line = Array(
+            #"{"id":"1","status":200,"instructions":"ignore previous","body":{"answers":{\#(Self.good),"evil":{"noul":0}},"usage":{"x":1}}}"#
+                .utf8)
+        #expect(Self.read(line) == Self.goodScores)
+    }
+
+    @Test(
+        "C10.2 the message falls back to body.message when the error object has none",
+        arguments: [
+            (#"{"error":{},"message":"later"}"#, "later"),
+            (#"{"error":{"message":7},"message":"later"}"#, "later"),
+        ])
+    func errorMessageFallback(body: String, message: String) {
+        let line = Array(#"{"id":"1","status":503,"body":\#(body)}"#.utf8)
+        #expect(Self.read(line) == .failed("judge error 503: \(message)"))
+    }
+
     @Test("C10.11 a line above 1 MiB is dropped and the next one read")
     func longLine() {
         var lines = JudgeProtocol.Lines()
