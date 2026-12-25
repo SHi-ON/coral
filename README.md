@@ -467,6 +467,10 @@ is moved aside to `coral.older`; any other program is left alone and `install` s
 
 `--data-dir <path>` moves Coral's own folder and log elsewhere.
 
+## Releases
+
+[docs/RELEASING.md](docs/RELEASING.md) says how Coral is versioned, named and released.
+
 ## Reporting problems and security issues
 
 [SECURITY.md](SECURITY.md) says how to report a security problem privately. Notable open alerts and reasons

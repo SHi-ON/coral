@@ -106,6 +106,7 @@ A change that breaks one of these is wrong even if its tests pass.
 - Releases are `vMAJOR.MINOR.0` tags only. A published tag is never moved or
   deleted; a repository rule for `v*` tags limits who can create them and refuses
   updates and deletion.
+  [docs/RELEASING.md](docs/RELEASING.md) has the process.
 - A change to a pin (`Package.resolved`, an action's commit SHA, the runner or the
   Xcode version) is reviewed as a change of its own. Try a newer toolchain on a
   branch before changing the runner or the documented minimum.
