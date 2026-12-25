@@ -21,6 +21,11 @@ public struct IPAddress: Hashable, Sendable, CustomStringConvertible {
         }
     }
 
+    /// 4 or 16 bytes, as in a range of the policy.
+    init(bytes: [UInt8]) {
+        self.bytes = bytes
+    }
+
     public var isIPv4: Bool { bytes.count == 4 }
 
     public var description: String {

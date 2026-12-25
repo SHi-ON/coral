@@ -80,7 +80,7 @@ public struct Policy: Sendable {
     /// Of the bytes this policy was read from.
     public let fingerprint: String
 
-    /// `home` replaces `~` in program paths.
+    /// `home` replaces `~` in program paths and at the start of `judge.omp`.
     public init(data: Data, home: String) throws(PolicyError) {
         fingerprint = Fingerprint.of(bytes: data)
         guard let text = String(validating: data, as: UTF8.self) else {
@@ -108,7 +108,7 @@ public struct Policy: Sendable {
         }
         sharedHosts = try root.strings("shared_hosts").map(sharedSuffix)
         if var table = try root.table("judge") {
-            judge = try judgeSettings(&table)
+            judge = try judgeSettings(&table, home: home)
         }
         if var table = try root.table("cutoffs") {
             cutoffs = try readCutoffs(&table)
@@ -140,6 +140,9 @@ public struct PolicyStore: Sendable {
     public private(set) var policy: Policy?
     public private(set) var problem: String?
     private let home: String
+    /// The last text parsed and what came of it. The listener reads the file at every tick, and
+    /// parsing a large policy each time is most of its idle work.
+    private var parsed: (data: Data, problem: String?)?
 
     public init(home: String) {
         self.home = home
@@ -153,12 +156,17 @@ public struct PolicyStore: Sendable {
     }
 
     public mutating func load(_ data: Data) {
+        if let parsed, parsed.data == data {
+            problem = parsed.problem
+            return
+        }
         do {
             policy = try Policy(data: data, home: home)
             problem = nil
         } catch {
             problem = error.description
         }
+        parsed = (data, problem)
     }
 
     /// The file is missing or could not be read.
@@ -180,7 +188,7 @@ private func sharedSuffix(_ text: String) throws -> String {
     return suffix
 }
 
-private func judgeSettings(_ table: inout StrictTable) throws -> JudgeSettings {
+private func judgeSettings(_ table: inout StrictTable, home: String) throws -> JudgeSettings {
     var judge = JudgeSettings()
     judge.omp = try table.string("omp") ?? judge.omp
     judge.model = try table.string("model") ?? judge.model
@@ -191,6 +199,10 @@ private func judgeSettings(_ table: inout StrictTable) throws -> JudgeSettings {
     }
     guard !judge.omp.isEmpty, !trimmed(judge.model).isEmpty else {
         throw PolicyError("judge.omp and judge.model must not be empty")
+    }
+    if judge.omp.hasPrefix("~/") {
+        let parts = pathComponents(home) + pathComponents(String(judge.omp.dropFirst(2)))
+        judge.omp = "/" + parts.joined(separator: "/")
     }
     try table.finish()
     return judge

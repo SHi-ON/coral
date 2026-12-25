@@ -77,7 +77,7 @@ private let hostCases: [(String, String, String, [String], Bool)] = [
     ("C2.13", "allow", "192.0.2.1", ["192.0.2.01", "3221225985"], false),
 ]
 
-private let scribe = block("programs = [\"/Applications/Scribe.app\"]\nhosts = [\"scribe.example\"]")
+private let scribe = block("programs = [\"/Applications/Quillmark.app\"]\nhosts = [\"quillmark.example\"]")
 private let folders =
     block("programs = [\"/Applications/Scribe.app\"]") + allow("programs = [\"/tmp/GoodApp/\"]")
 private let devFolders = allow("programs = [\"~/Development/app/\", \"~/Development/app-*/\"]")
@@ -97,11 +97,11 @@ private func bundle(_ path: String, _ id: String?) -> Program {
 }
 
 private let programCases: [(String, String, Program, String, Verdict?)] = [
-    ("C3.1", scribe, unsigned("/Applications/Scribe.app/Contents/Helpers/h"), "scribe.example", .block),
-    ("C3.1", scribe, developer("/Applications/Scribe.app"), "scribe.example", .block),
-    ("C3.2", scribe, unsigned("/Applications/Scribe.app2/h"), "scribe.example", nil),
-    ("C3.2", scribe, unsigned("/Applications/Scribe.app/h"), "other.example", nil),
-    ("C3.2", scribe, unsigned("/Applications/Other.app/h"), "scribe.example", nil),
+    ("C3.1", scribe, unsigned("/Applications/Quillmark.app/Contents/Helpers/h"), "quillmark.example", .block),
+    ("C3.1", scribe, developer("/Applications/Quillmark.app"), "quillmark.example", .block),
+    ("C3.2", scribe, unsigned("/Applications/Quillmark.app2/h"), "quillmark.example", nil),
+    ("C3.2", scribe, unsigned("/Applications/Quillmark.app/h"), "other.example", nil),
+    ("C3.2", scribe, unsigned("/Applications/Other.app/h"), "quillmark.example", nil),
     ("C3.3", folders, unsigned("/applications/scribe.app/x"), "a.example", .block),
     ("C3.4", folders, unsigned("/tmp/GoodApp/prog"), "a.example", .allow),
     ("C3.4", folders, unsigned("/tmp/goodapp/prog"), "a.example", nil),

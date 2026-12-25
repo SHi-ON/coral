@@ -109,6 +109,12 @@ private let broken: [(String, String)] = [
         #expect(throws: PolicyError.self) { try load(text) }
     }
 
+    @Test func homeFolderStartsTheJudgePath() throws {
+        #expect(try load("[judge]\nomp = \"~/.local/bin/omp\"").judge.omp == "/Users/ada/.local/bin/omp")
+        #expect(try load("[judge]\nomp = \"/opt/x/~/omp\"").judge.omp == "/opt/x/~/omp")
+        #expect(try load("[judge]\nomp = \"~bob/omp\"").judge.omp == "~bob/omp")
+    }
+
     @Test(arguments: ["*", "", "/", "~", "0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96", "10.0.0.0/00"])
     func allowHostMatchingEverything(host: String) {  // C1.10
         #expect(throws: PolicyError.self) { try load(allow("hosts = [\"\(host)\"]")) }
@@ -154,6 +160,21 @@ private let broken: [(String, String)] = [
         #expect(store.actingPolicy?.statement == "second" && store.status.problem == nil)
         store.fail("missing")
         #expect(store.actingPolicy == nil && store.policy != nil)
+    }
+
+    @Test func theSameTextAgainGivesTheSameOutcome() {
+        var store = PolicyStore(home: "/Users/ada")
+        let good = Data("statement = \"first\"".utf8)
+        store.load(good)
+        store.fail("missing")
+        store.load(good)
+        #expect(store.actingPolicy?.statement == "first" && store.problem == nil)
+        let broken = Data("statement = 1".utf8)
+        store.load(broken)
+        let refused = store.status
+        store.fail("missing")
+        store.load(broken)
+        #expect(store.actingPolicy == nil && store.status == refused)
     }
 
     @Test func aBrokenFileAtStartGivesNoPolicy() {  // C1.24
