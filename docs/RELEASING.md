@@ -82,6 +82,8 @@ gh workflow list -R Aureuma/homebrew-coral --all
   without activity.
 - macOS, Xcode and Swift are current stable releases and match the pins in the workflows and the
   README.
+- The tap commit pinned in CI includes the latest change to the tap's formula template and
+  `scripts/smoke.rb`.
 - The live cases in [test-cases-live.md](test-cases-live.md) that the release relies on have
   passed on this build on a real Mac. CI cannot prove permissions or live presses.
 

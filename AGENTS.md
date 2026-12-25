@@ -110,6 +110,9 @@ A change that breaks one of these is wrong even if its tests pass.
 - A change to a pin (`Package.resolved`, an action's commit SHA, the runner or the
   Xcode version) is reviewed as a change of its own. Try a newer toolchain on a
   branch before changing the runner or the documented minimum.
+- CI installs a preview through the Homebrew tap, pinned to a full tap commit.
+  Refresh that pin here whenever the tap's formula template or `scripts/smoke.rb`
+  changes.
 - `Package.swift`, `Package.resolved`, `Version.swift`, the shared types in
   CoralCore, and the command list are changed only while integrating, one item
   after the other. One commit per item.
