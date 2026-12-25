@@ -95,6 +95,19 @@ import Testing
         }
     }
 
+    @Test(
+        "A real window list entry of an alert counts, at both levels LuLu uses",
+        arguments: [(0, true), (101, true), (103, false), (25, false)])
+    func windowListEntry(layer: Int, counts: Bool) {
+        // The keys of CGWindowListCopyWindowInfo on macOS 27.3, without Screen Recording access.
+        let entry: NSDictionary = [
+            "kCGWindowOwnerPID": 4242, "kCGWindowLayer": layer, "kCGWindowNumber": 7,
+            "kCGWindowBounds": ["X": 955, "Y": 234, "Width": 650, "Height": 489],
+        ]
+        #expect(RealAXSource.couldBeAlert(entry, pid: 4242) == counts)
+        #expect(!RealAXSource.couldBeAlert(entry, pid: 4243))
+    }
+
     private struct AlertTree {
         var root: FakeNode
         var scope: FakeNode

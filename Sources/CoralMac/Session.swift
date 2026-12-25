@@ -3,8 +3,10 @@ import CoralCore
 import CoreGraphics
 import Foundation
 
-/// The screen session, read from the current session dictionary. A missing dictionary, a missing
-/// or unreadable key, no local console or no online main display all mean `locked`.
+/// The screen session, read from the current session dictionary. A missing dictionary, no local
+/// console, a main display that is not online or is asleep, or an unreadable value all mean
+/// `locked`. macOS puts the lock
+/// key into the dictionary only while the screen is locked, so its absence means unlocked.
 public struct SystemSessionState: SessionState {
     /// The undocumented lock key; read only in `status(dictionary:mainDisplayOnline:)`.
     static let screenIsLockedKey = "CGSSessionScreenIsLocked"
@@ -12,16 +14,21 @@ public struct SystemSessionState: SessionState {
     public init() {}
 
     public func status() -> SessionStatus {
-        Self.status(
+        let display = CGMainDisplayID()
+        return Self.status(
             dictionary: CGSessionCopyCurrentDictionary() as? [String: Any],
-            mainDisplayOnline: CGDisplayIsOnline(CGMainDisplayID()) != 0)
+            mainDisplayOnline: CGDisplayIsOnline(display) != 0,
+            mainDisplayAsleep: CGDisplayIsAsleep(display) != 0)
     }
 
-    static func status(dictionary: [String: Any]?, mainDisplayOnline: Bool) -> SessionStatus {
-        guard mainDisplayOnline, let dictionary else { return .locked }
+    /// A sleeping display stays online, so the two are asked apart.
+    static func status(
+        dictionary: [String: Any]?, mainDisplayOnline: Bool, mainDisplayAsleep: Bool
+    ) -> SessionStatus {
+        guard mainDisplayOnline, !mainDisplayAsleep, let dictionary else { return .locked }
         guard flag(dictionary[String(kCGSessionOnConsoleKey)]) == true else { return .locked }
-        guard let locked = flag(dictionary[screenIsLockedKey]) else { return .locked }
-        return locked ? .locked : .usable
+        guard let lockValue = dictionary[screenIsLockedKey] else { return .usable }
+        return flag(lockValue) == false ? .usable : .locked
     }
 
     private static func flag(_ value: Any?) -> Bool? {

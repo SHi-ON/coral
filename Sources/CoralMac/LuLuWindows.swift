@@ -65,7 +65,7 @@ public final class LuLuWindows: WindowDriver {
     var bound: [UInt64: Bound] = [:]
     var current: ProcessIdentity?
     var lastReading: [UInt64: WindowReading] = [:]
-    var pressedNumbers: Set<UInt64> = []
+    var pressedAlerts: Set<PressedKey> = []
     var pointerTracks: [UInt64: PointerTrack] = [:]
     var lastButtonDownAt: Instant?
     private var nextNumber: UInt64 = 1
@@ -323,24 +323,36 @@ struct RealAXSource: AXSource {
         guard let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) else {
             return false
         }
-        let windows = list
-        for index in 0..<CFArrayGetCount(windows) {
-            guard let raw = CFArrayGetValueAtIndex(windows, index) else { continue }
+        for index in 0..<CFArrayGetCount(list) {
+            guard let raw = CFArrayGetValueAtIndex(list, index) else { continue }
             let object = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
             guard CFGetTypeID(object) == CFDictionaryGetTypeID() else { continue }
             let dictionary = unsafeDowncast(object, to: CFDictionary.self) as NSDictionary
-            guard number(dictionary, "PID") == Double(pid), number(dictionary, "Layer") == 0
-            else { continue }
-            if let name = dictionary["Name"] as? String, !name.isEmpty, name != "LuLu Alert" {
-                continue
-            }
-            guard let bounds = dictionary["Bounds"] as? NSDictionary,
-                let width = number(bounds, "Width"), let height = number(bounds, "Height"),
-                width > 0, height > 0, width <= Self.maxAlertWidth, height <= Self.maxAlertHeight
-            else { continue }
-            return true
+            if Self.couldBeAlert(dictionary, pid: pid) { return true }
         }
         return false
+    }
+
+    /// LuLu 4.6.0 shows an alert at the normal level and raises it to the pop-up menu level two
+    /// seconds later. The name is missing without Screen Recording access.
+    static func couldBeAlert(_ window: NSDictionary, pid: Int32) -> Bool {
+        func number(_ dictionary: NSDictionary, _ key: CFString) -> Double? {
+            (dictionary[key as String] as? NSNumber)?.doubleValue
+        }
+        let levels = [CGWindowLevelKey.normalWindow, .popUpMenuWindow].map {
+            Double(CGWindowLevelForKey($0))
+        }
+        guard number(window, kCGWindowOwnerPID) == Double(pid),
+            let layer = number(window, kCGWindowLayer), levels.contains(layer)
+        else { return false }
+        if let name = window[kCGWindowName as String] as? String, !name.isEmpty, name != "LuLu Alert" {
+            return false
+        }
+        guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+            let width = (bounds["Width"] as? NSNumber)?.doubleValue,
+            let height = (bounds["Height"] as? NSNumber)?.doubleValue
+        else { return false }
+        return width > 0 && height > 0 && width <= maxAlertWidth && height <= maxAlertHeight
     }
 
     static func identity(pid: Int32) -> ProcessIdentity? {
@@ -349,10 +361,6 @@ struct RealAXSource: AXSource {
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
         return ProcessIdentity(
             pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec)
-    }
-
-    private func number(_ dictionary: NSDictionary, _ key: String) -> Double? {
-        (dictionary[key] as? NSNumber)?.doubleValue
     }
 }
 

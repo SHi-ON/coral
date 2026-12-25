@@ -123,7 +123,23 @@ public enum AlertParser {
             AlertSnapshot(
                 id: id, pid: pid, name: name, path: path, args: args, timeStamp: timeStamp,
                 endpoint: endpoint, scope: try scope(elements),
-                duration: try duration(elements, hoursField: hours)))
+                duration: try duration(elements, hoursField: hours), disabled: disabled(elements)))
+    }
+
+    private static func disabled(_ elements: [AlertElement]) -> Set<AlertControl> {
+        var found: Set<AlertControl> = []
+        for element in elements where !element.enabled {
+            switch (element.role, element.title) {
+            case ("AXButton", "Allow"): found.insert(.allow)
+            case ("AXButton", "Block"): found.insert(.block)
+            case ("AXPopUpButton", _): found.insert(.scope)
+            case ("AXRadioButton", "Always"): found.insert(.always)
+            case ("AXRadioButton", "Once"): found.insert(.once)
+            case ("AXRadioButton", "Expires in:"): found.insert(.expires)
+            default: break
+            }
+        }
+        return found
     }
 
     private static func scope(_ elements: [AlertElement]) throws(Refusal) -> RuleScope {

@@ -16,38 +16,75 @@ private func dictionary(onConsole: Any? = true, locked: Any? = false) -> [String
 @Suite struct SessionTests {
     @Test("A missing dictionary means locked")
     func missingDictionary() {
-        #expect(SystemSessionState.status(dictionary: nil, mainDisplayOnline: true) == .locked)
+        #expect(
+            SystemSessionState.status(dictionary: nil, mainDisplayOnline: true, mainDisplayAsleep: false)
+                == .locked)
     }
 
     @Test("A missing on-console key means locked")
     func missingOnConsole() {
         #expect(
-            SystemSessionState.status(dictionary: dictionary(onConsole: nil), mainDisplayOnline: true)
+            SystemSessionState.status(
+                dictionary: dictionary(onConsole: nil), mainDisplayOnline: true, mainDisplayAsleep: false)
                 == .locked)
         #expect(
-            SystemSessionState.status(dictionary: dictionary(onConsole: false), mainDisplayOnline: true)
+            SystemSessionState.status(
+                dictionary: dictionary(onConsole: false), mainDisplayOnline: true, mainDisplayAsleep: false)
                 == .locked)
     }
 
-    @Test("A missing lock key means locked")
+    @Test("A missing lock key means unlocked, an unreadable one locked")
     func missingLockKey() {
         #expect(
-            SystemSessionState.status(dictionary: dictionary(locked: nil), mainDisplayOnline: true)
-                == .locked)
+            SystemSessionState.status(
+                dictionary: dictionary(locked: nil), mainDisplayOnline: true, mainDisplayAsleep: false)
+                == .usable)
         #expect(
-            SystemSessionState.status(dictionary: dictionary(locked: "yes"), mainDisplayOnline: true)
+            SystemSessionState.status(
+                dictionary: dictionary(locked: "yes"), mainDisplayOnline: true, mainDisplayAsleep: false)
                 == .locked)
+    }
+
+    @Test("The dictionary of a real unlocked session is usable")
+    func realUnlockedSession() {
+        // The keys macOS 27.3 returns while unlocked; the values are invented.
+        let session: [String: Any] = [
+            "CGSSessionUniqueSessionUUID": "00000000-0000-0000-0000-000000000000",
+            "kCGSSessionAuditIDKey": 100_000,
+            "kCGSSessionGroupIDKey": 20,
+            "kCGSSessionLoginwindowSafeLogin": false,
+            "kCGSSessionOnConsoleKey": true,
+            "kCGSSessionSystemSafeBoot": false,
+            "kCGSSessionUserIDKey": 501,
+            "kCGSSessionUserNameKey": "someone",
+            "kCGSessionLoginDoneKey": true,
+            "kCGSessionLongUserNameKey": "Some One",
+            "kSCSecuritySessionID": 100_000,
+        ]
+        #expect(
+            SystemSessionState.status(dictionary: session, mainDisplayOnline: true, mainDisplayAsleep: false)
+                == .usable)
     }
 
     @Test("Locked, unlocked and a gone display")
     func states() {
         #expect(
-            SystemSessionState.status(dictionary: dictionary(locked: true), mainDisplayOnline: true)
+            SystemSessionState.status(
+                dictionary: dictionary(locked: true), mainDisplayOnline: true, mainDisplayAsleep: false)
                 == .locked)
         #expect(
-            SystemSessionState.status(dictionary: dictionary(), mainDisplayOnline: true) == .usable)
+            SystemSessionState.status(
+                dictionary: dictionary(), mainDisplayOnline: true, mainDisplayAsleep: false) == .usable)
         #expect(
-            SystemSessionState.status(dictionary: dictionary(), mainDisplayOnline: false) == .locked)
+            SystemSessionState.status(
+                dictionary: dictionary(), mainDisplayOnline: false, mainDisplayAsleep: false) == .locked)
+    }
+
+    @Test("A sleeping display means locked although it is online")
+    func sleepingDisplay() {
+        #expect(
+            SystemSessionState.status(
+                dictionary: dictionary(), mainDisplayOnline: true, mainDisplayAsleep: true) == .locked)
     }
 
     @Test("Numbers from the session dictionary are flags too")
@@ -55,11 +92,11 @@ private func dictionary(onConsole: Any? = true, locked: Any? = false) -> [String
         #expect(
             SystemSessionState.status(
                 dictionary: dictionary(onConsole: NSNumber(value: 1), locked: NSNumber(value: 0)),
-                mainDisplayOnline: true) == .usable)
+                mainDisplayOnline: true, mainDisplayAsleep: false) == .usable)
         #expect(
             SystemSessionState.status(
                 dictionary: dictionary(onConsole: NSNumber(value: 1), locked: NSNumber(value: 1)),
-                mainDisplayOnline: true) == .locked)
+                mainDisplayOnline: true, mainDisplayAsleep: false) == .locked)
     }
 
     @Test("The watcher reports the start status and then only changes")

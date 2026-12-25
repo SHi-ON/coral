@@ -89,8 +89,9 @@ import Testing
 
     private final class FakeSource: AXSource {
         var app: FakeNode?
+        var permitted = true
 
-        func isPermitted(prompt: Bool) -> Bool { true }
+        func isPermitted(prompt: Bool) -> Bool { permitted }
 
         func luluIdentity() -> ProcessIdentity? { LuLuControlsTests.lulu }
 
@@ -529,10 +530,10 @@ import Testing
         harness.focus(harness.window.radio("Once"))
         #expect(harness.driver.selectRemoteEndpoint(token) == .held(.focusInAlert))
         #expect(harness.driver.setDuration(.once, in: token) == .held(.focusInAlert))
-        #expect(harness.driver.press(.allow, in: token) == .held(.focusInAlert))
+        #expect(harness.driver.press(.allow, in: token, unless: { nil }) == .held(.focusInAlert))
         #expect(harness.window.log.entries.isEmpty)
         harness.focus(harness.window.allowButton)
-        #expect(harness.driver.press(.allow, in: token) == .performed(error: nil))
+        #expect(harness.driver.press(.allow, in: token, unless: { nil }) == .performed(error: nil))
         #expect(harness.window.log.contains("press:allow"))
     }
 
@@ -600,9 +601,13 @@ import Testing
             Issue.record("no full reading")
             return
         }
-        #expect(harness.driver.press(.allow, in: token) == .performed(error: nil))
-        #expect(harness.driver.press(.allow, in: token) == .notPerformed("this window was already pressed"))
-        #expect(harness.driver.press(.block, in: token) == .notPerformed("this window was already pressed"))
+        #expect(harness.driver.press(.allow, in: token, unless: { nil }) == .performed(error: nil))
+        #expect(
+            harness.driver.press(.allow, in: token, unless: { nil })
+                == .notPerformed("this alert was already pressed"))
+        #expect(
+            harness.driver.press(.block, in: token, unless: { nil })
+                == .notPerformed("this alert was already pressed"))
         #expect(harness.window.log.count("press:allow") == 1)
 
         let failing = Harness(FakeWindow(scope: "Remote Endpoint"))
@@ -611,10 +616,10 @@ import Testing
             Issue.record("no full reading")
             return
         }
-        #expect(failing.driver.press(.allow, in: failingToken) == .performed(error: "boom"))
+        #expect(failing.driver.press(.allow, in: failingToken, unless: { nil }) == .performed(error: "boom"))
         #expect(
-            failing.driver.press(.allow, in: failingToken)
-                == .notPerformed("this window was already pressed"))
+            failing.driver.press(.allow, in: failingToken, unless: { nil })
+                == .notPerformed("this alert was already pressed"))
         #expect(failing.window.log.count("press:allow") == 1)
     }
 
@@ -625,7 +630,7 @@ import Testing
             Issue.record("no full reading")
             return
         }
-        #expect(harness.driver.press(.allow, in: token) == .performed(error: nil))
+        #expect(harness.driver.press(.allow, in: token, unless: { nil }) == .performed(error: nil))
         // A complete list transiently omits the still-closing window.
         harness.app.listedWindows = []
         guard case .success(let empty) = harness.driver.list(), empty.windows.isEmpty else {
@@ -642,9 +647,74 @@ import Testing
         _ = harness.full(returned)
         #expect(returned == token)
         #expect(
-            harness.driver.press(.allow, in: returned)
-                == .notPerformed("this window was already pressed"))
+            harness.driver.press(.allow, in: returned, unless: { nil })
+                == .notPerformed("this alert was already pressed"))
         #expect(harness.window.log.count("press:allow") == 1)
+    }
+
+    @Test("the same window showing another alert is pressed again, the pressed one never")
+    func anotherAlertInThePressedWindow() throws {
+        let harness = Harness(FakeWindow(scope: "Remote Endpoint"))
+        let (token, first) = try #require(harness.boundFull())
+        #expect(harness.driver.press(.allow, in: token, unless: { nil }) == .performed(error: nil))
+        let stamp = harness.window.stamp.fields
+        harness.window.stamp.fields["AXValue"] = "Time stamp: 23:59:59"
+        #expect(try #require(harness.full(token)).id != first.id)
+        #expect(harness.driver.press(.allow, in: token, unless: { nil }) == .performed(error: nil))
+        harness.window.stamp.fields = stamp
+        #expect(try #require(harness.full(token)).id == first.id)
+        #expect(
+            harness.driver.press(.allow, in: token, unless: { nil })
+                == .notPerformed("this alert was already pressed"))
+        #expect(harness.window.log.count("press:allow") == 2)
+    }
+
+    @Test("only another shown host in the pressed window is not pressed again")
+    func anotherShownHostInThePressedWindow() throws {
+        let harness = Harness(FakeWindow(scope: "Remote Endpoint"))
+        let (token, first) = try #require(harness.boundFull())
+        #expect(harness.driver.press(.allow, in: token, unless: { nil }) == .performed(error: nil))
+        harness.window.message.fields["AXValue"] = "is connecting to other.example"
+        #expect(try #require(harness.full(token)).id != first.id)
+        #expect(
+            harness.driver.press(.allow, in: token, unless: { nil })
+                == .notPerformed("this alert was already pressed"))
+        #expect(harness.window.log.count("press:allow") == 1)
+    }
+
+    @Test("S2: permission lost during the prepared walk refuses before the button is pressed")
+    func permissionLostDuringWalk() {
+        let harness = Harness(FakeWindow(scope: "Remote Endpoint"))
+        guard let (token, _) = harness.boundFull() else {
+            Issue.record("no full reading")
+            return
+        }
+        harness.window.root.onChildren = { [weak harness] in harness?.source.permitted = false }
+        #expect(
+            harness.driver.press(.allow, in: token, unless: { nil })
+                == .notPerformed("no permission for LuLu"))
+        #expect(!harness.window.log.contains("press:allow"))
+        #expect(!harness.window.log.contains("press:block"))
+    }
+
+    @Test("S2: the caller's refusal is asked after the walk and leaves the window unpressed")
+    func refusalAfterWalk() {
+        let harness = Harness(FakeWindow(scope: "Remote Endpoint"))
+        guard let (token, _) = harness.boundFull() else {
+            Issue.record("no full reading")
+            return
+        }
+        var walked = false
+        harness.window.root.onChildren = { walked = true }
+        var walkedWhenAsked = false
+        #expect(
+            harness.driver.press(.allow, in: token) {
+                walkedWhenAsked = walked
+                return "no longer"
+            } == .changed("no longer"))
+        #expect(walkedWhenAsked)
+        #expect(!harness.window.log.contains("press:allow"))
+        #expect(harness.driver.press(.allow, in: token, unless: { nil }) == .performed(error: nil))
     }
 
     @Test("An element going invalid mid-operation refuses without pressing a button")
@@ -691,7 +761,7 @@ import Testing
         }
         #expect(isRefused(harness.driver.selectRemoteEndpoint(token)))
         #expect(isRefused(harness.driver.setDuration(.once, in: token)))
-        #expect(harness.driver.press(.allow, in: token) != .performed(error: nil))
+        #expect(harness.driver.press(.allow, in: token, unless: { nil }) != .performed(error: nil))
         #expect(harness.window.log.entries.isEmpty)
     }
 
@@ -821,7 +891,7 @@ import Testing
             Issue.record("no full reading")
             return
         }
-        #expect(harness.driver.press(.block, in: token) == .performed(error: nil))
+        #expect(harness.driver.press(.block, in: token, unless: { nil }) == .performed(error: nil))
         #expect(harness.window.log.contains("press:block"))
 
         let disabled = Harness(FakeWindow(scope: "Remote Endpoint"))
@@ -831,7 +901,7 @@ import Testing
             return
         }
         #expect(
-            disabled.driver.press(.allow, in: disabledToken)
+            disabled.driver.press(.allow, in: disabledToken, unless: { nil })
                 == .notPerformed("the Allow button is disabled"))
         #expect(disabled.window.log.entries.isEmpty)
     }
@@ -863,7 +933,7 @@ import Testing
         #expect(harness.driver.ownerActivity(token) == nil)
         harness.input.point = (142, 150)
         #expect(harness.driver.ownerActivity(token) == .pointerMoved)
-        #expect(harness.driver.press(.allow, in: token) == .held(.pointerMoved))
+        #expect(harness.driver.press(.allow, in: token, unless: { nil }) == .held(.pointerMoved))
         #expect(!harness.window.log.contains("press:allow"))
         harness.clock.advance(by: .milliseconds(1500))
         #expect(harness.driver.ownerActivity(token) == nil)
@@ -916,7 +986,7 @@ import Testing
         #expect(isChanged(harness.driver.selectRemoteEndpoint(token)))
         #expect(isChanged(harness.driver.setDuration(.once, in: token)))
         #expect(
-            harness.driver.press(.allow, in: token)
+            harness.driver.press(.allow, in: token, unless: { nil })
                 == .changed("LuLu did not pass its signature check"))
         #expect(harness.window.log.entries.isEmpty)
 

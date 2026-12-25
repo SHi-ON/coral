@@ -120,6 +120,7 @@ import Testing
             return element
         }
         #expect(try #require(Self.snapshot(elements)).pid == 4242)
+        #expect(Self.snapshot(elements)?.disabled == [.always, .expires])
     }
 
     @Test("F51: scope, duration and reverse DNS do not change the alert")
@@ -137,6 +138,13 @@ import Testing
         #expect(changed.scope == .remoteEndpoint)
         #expect(changed.duration == .expires(hours: 2, minutes: nil))
         #expect(changed.id == Self.snapshot(Self.full)?.id)
+    }
+
+    /// A reading equal to the last one does not end the rest of refusing controls.
+    @Test("a reverse DNS name that arrives late gives an equal reading")
+    func lateReverseName() throws {
+        let late = try #require(Self.snapshot(Self.replacing("host.example.net", "other.example.net")))
+        #expect(late == Self.snapshot(Self.full))
     }
 
     @Test func openScopeMenu() throws {

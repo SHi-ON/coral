@@ -797,14 +797,16 @@ extension LuLuWindows {
 
     // MARK: - Press
 
-    public func press(_ action: RuleAction, in window: WindowToken) -> PressAttempt {
-        guard !pressedNumbers.contains(window.number) else {
-            return .notPerformed("this window was already pressed")
-        }
+    public func press(
+        _ action: RuleAction, in window: WindowToken, unless refusal: () -> String?
+    ) -> PressAttempt {
         let expect: AlertSnapshot
         switch fullExpectation(window) {
         case .stop(let result): return pressOutcome(result)
         case .value(let value): expect = value
+        }
+        guard !pressedAlerts.contains(PressedKey(expect)) else {
+            return .notPerformed("this alert was already pressed")
         }
         let preparedWindow: PreparedWindow
         switch prepared(window, expect: expect) {
@@ -819,7 +821,15 @@ extension LuLuWindows {
         guard let button = controlNode(info) else {
             return .notPerformed("the \(title) button cannot be pressed")
         }
-        pressedNumbers.insert(window.number)
+        // Last look before dispatch: the prepared walk above may have taken seconds
+        // (a LuLu verification miss), and permission or the caller's grounds may be gone.
+        guard isPermitted() else {
+            return .notPerformed("no permission for LuLu")
+        }
+        if let why = refusal() {
+            return .changed(why)
+        }
+        pressedAlerts.insert(PressedKey(expect))
         switch button.press() {
         case .success: return .performed(error: nil)
         case .failure(let failure): return .performed(error: failureText(failure))
