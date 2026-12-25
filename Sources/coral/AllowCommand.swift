@@ -19,7 +19,8 @@ struct Allow: ParsableCommand {
         let paths = CommandSupport.paths(home: home, dataDirectory: dataDir)
         let policy = try CommandSupport.loadPolicy(
             at: paths.policy, home: CoralCommandSupport.homePath(home))
-        let ledger = try Ledger(paths.database)
+        let ledger = try CommandSupport.existingLedger(paths)
+        CoralCommandSupport.announceWaits(ledger)
         try CoralCommandSupport.emit(
             OwnerDecisionCommand.run(
                 verdict: .allow, ids: ids, ledger: ledger, policy: policy, now: Date()))

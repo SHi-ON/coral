@@ -23,9 +23,11 @@ struct ListenOn: ParsableCommand {
     func run() throws {
         let home = try CoralCommandSupport.homeURL()
         let paths = CommandSupport.paths(home: home, dataDirectory: dataDir)
+        let ledger = try Ledger(paths.database)
+        CoralCommandSupport.announceWaits(ledger)
         try CoralCommandSupport.emit(
             CoralMac.ListenCommand.setOn(
-                true, paths: paths, ledger: try Ledger(paths.database),
+                true, paths: paths, ledger: ledger,
                 journal: JournalFile(paths: paths)))
     }
 }
@@ -41,9 +43,11 @@ struct ListenOff: ParsableCommand {
     func run() throws {
         let home = try CoralCommandSupport.homeURL()
         let paths = CommandSupport.paths(home: home, dataDirectory: dataDir)
+        let ledger = try Ledger(paths.database)
+        CoralCommandSupport.announceWaits(ledger)
         try CoralCommandSupport.emit(
             CoralMac.ListenCommand.setOn(
-                false, paths: paths, ledger: try Ledger(paths.database),
+                false, paths: paths, ledger: ledger,
                 journal: JournalFile(paths: paths)))
     }
 }

@@ -182,6 +182,29 @@ private func copiedBinary(codesignArguments: [String]) throws -> Copied {
     return Copied(folder: folder, url: url)
 }
 
+/// An unsigned copy that stays running. The kernel kills unsigned arm64 code right after exec, so a
+/// verification would have to win a race against it; the x86_64 slice runs under Rosetta.
+private func runnableUnsignedCopy() throws -> Copied {
+    let copy = try copiedBinary(codesignArguments: [])
+    let thin = copy.folder.url.appending(path: "thin")
+    let lipo = Process()
+    lipo.executableURL = URL(filePath: "/usr/bin/lipo")
+    lipo.arguments = [
+        copy.url.path(percentEncoded: false), "-thin", "x86_64", "-output", thin.path(percentEncoded: false),
+    ]
+    try lipo.run()
+    lipo.waitUntilExit()
+    #expect(lipo.terminationStatus == 0)
+    _ = try FileManager.default.replaceItemAt(copy.url, withItemAt: thin)
+    let signer = Process()
+    signer.executableURL = URL(filePath: "/usr/bin/codesign")
+    signer.arguments = ["--remove-signature", copy.url.path(percentEncoded: false)]
+    try signer.run()
+    signer.waitUntilExit()
+    #expect(signer.terminationStatus == 0)
+    return copy
+}
+
 private func toolchainSwiftc() -> String {
     let lookup = Process()
     lookup.executableURL = URL(filePath: "/usr/bin/xcrun")
@@ -317,6 +340,10 @@ private func toolchainSwiftc() -> String {
         LuLuPathForm.form(ofExecutable: "\(base)/Foo.framework/Versions/A/Foo")
             == "\(base)/Foo.framework")
 
+    try plist("\(base)/Quiet.xpc/Info.plist", ["CFBundleIdentifier": "com.example.quiet"])
+    try touch("\(base)/Quiet.xpc/Quiet")
+    #expect(LuLuPathForm.form(ofExecutable: "\(base)/Quiet.xpc/Quiet") == "\(base)/Quiet.xpc")
+
     try touch("\(base)/bin/tool")
     #expect(LuLuPathForm.form(ofExecutable: "\(base)/bin/tool") == "\(base)/bin/tool")
 }
@@ -418,7 +445,7 @@ private func toolchainSwiftc() -> String {
 }
 
 @Test func verifiesRunningUnsignedCopy() async throws {
-    let copy = try copiedBinary(codesignArguments: ["--remove-signature"])
+    let copy = try runnableUnsignedCopy()
     let child = try spawnRunning(copy.url.path(percentEncoded: false))
     defer { stop(child) }
     // The checker's bound for this test, still a bound: a genuinely hung Security check fails
@@ -555,6 +582,22 @@ private func toolchainSwiftc() -> String {
     #expect(process == changed)
 }
 
+@Test("A file replaced during the check is not verified")
+func fileReplacedDuringTheCheckIsUnverified() async throws {
+    let world = try World()
+    let replacement = world.folder.url.appending(path: "replacement")
+    try Data("another tool".utf8).write(to: replacement)
+    let target = world.file
+    // After the file's signature was read, before the file is looked at again.
+    world.signing.onGuest = { _ = rename(replacement.path, target.path) }
+    let outcome = await world.verifier().verify(world.request)
+    guard case .unverified(let why, _) = outcome else {
+        Issue.record("expected unverified, got \(outcome)")
+        return
+    }
+    #expect(why.contains("changed during the check"))
+}
+
 @Test func hangingCheckKeepsItsThread() async throws {
     let world = try World()
     let release = DispatchSemaphore(value: 0)
@@ -633,4 +676,36 @@ private func toolchainSwiftc() -> String {
     failing.fileResults = [.signed(developerInfo)]
     #expect(failingVerifier.isVerifiedLuLu(pid: 777))
     #expect(failing.guestCalls == 2)
+}
+
+@Test("An asking program is checked without its resources, a strict check still covers them")
+func askerResourcesAreNotValidated() throws {
+    let folder = try TemporaryFolder()
+    let app = folder.url.appending(path: "Asker.app")
+    let macOS = app.appending(path: "Contents/MacOS")
+    let resource = app.appending(path: "Contents/Resources/data.txt")
+    try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(
+        at: resource.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: URL(filePath: "/usr/bin/true"), to: macOS.appending(path: "asker"))
+    try PropertyListSerialization.data(
+        fromPropertyList: ["CFBundleIdentifier": "com.example.asker", "CFBundleExecutable": "asker"],
+        format: .xml, options: 0
+    ).write(to: app.appending(path: "Contents/Info.plist"))
+    try Data("sealed".utf8).write(to: resource)
+    try CodesignSigner(identity: .adHoc).sign(bundle: app)
+    try Data("changed".utf8).write(to: resource)
+    let checker = SecuritySigningChecker()
+
+    let asker = checker.staticInfo(at: app, strict: false, requirement: nil, enumerateSlices: false)
+    let strict = checker.staticInfo(at: app, strict: true, requirement: nil, enumerateSlices: false)
+
+    guard case .signed = asker else {
+        Issue.record("asker check gave \(asker)")
+        return
+    }
+    guard case .failed = strict else {
+        Issue.record("strict check gave \(strict)")
+        return
+    }
 }

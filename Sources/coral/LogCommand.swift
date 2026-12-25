@@ -22,7 +22,7 @@ struct Log: ParsableCommand {
     func run() throws {
         let home = try CoralCommandSupport.homeURL()
         let paths = CommandSupport.paths(home: home, dataDirectory: dataDir)
-        let ledger = try Ledger(paths.database)
+        let ledger = try CommandSupport.existingLedger(paths)
         try CoralCommandSupport.emit(
             CoralMac.LogCommand.run(ledger: ledger, id: id, left: left, limit: limit))
     }

@@ -2,7 +2,8 @@ import ArgumentParser
 import CoralMac
 import Foundation
 
-/// `coral judge … [--json]` (§8.9): offline, reads only the policy, presses and records nothing.
+/// `coral judge … [--json]` (§8.9): reads only the policy and the program file, presses and records
+/// nothing.
 struct Judge: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "judge",
@@ -23,7 +24,8 @@ struct Judge: AsyncParsableCommand {
     @Option(name: .customLong("protocol"), help: "tcp or udp. Informational. Default tcp.")
     var protocolName: String?
 
-    @Option(help: "apple, ad-hoc, unsigned, or a developer authority. Default unsigned.")
+    @Option(
+        help: "apple, ad-hoc, unsigned, or a developer authority, instead of reading the program file.")
     var signer: String?
 
     @Option(help: "A JSON-lines file of cases instead of the single-case options.")

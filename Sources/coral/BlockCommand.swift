@@ -17,7 +17,8 @@ struct Block: ParsableCommand {
     func run() throws {
         let home = try CoralCommandSupport.homeURL()
         let paths = CommandSupport.paths(home: home, dataDirectory: dataDir)
-        let ledger = try Ledger(paths.database)
+        let ledger = try CommandSupport.existingLedger(paths)
+        CoralCommandSupport.announceWaits(ledger)
         try CoralCommandSupport.emit(
             OwnerDecisionCommand.run(
                 verdict: .block, ids: ids, ledger: ledger, policy: nil, now: Date()))

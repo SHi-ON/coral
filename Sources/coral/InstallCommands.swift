@@ -13,18 +13,30 @@ struct InstallCommand: ParsableCommand {
             "Install Coral: a default policy if none exists, the app bundle, the background job and the link."
     )
 
-    @Option(name: .customLong("app"), help: "App bundle path (default: ~/Applications/Coral.app).")
+    @Option(
+        name: .customLong("app"),
+        help: "App bundle path (default: the installed app running this, else ~/Applications/Coral.app).")
     var app: String?
 
     @Option(
-        name: .customLong("data-dir"), help: "Data folder (default: ~/Library/Application Support/Coral).")
+        name: .customLong("data-dir"),
+        help: "Data folder (default: the installed app's, else ~/Library/Application Support/Coral).")
     var dataDir: String?
 
-    @Flag(name: .customLong("no-link"), help: "Do not link ~/.local/bin/coral to the installed binary.")
+    @Flag(
+        name: .customLong("no-link"),
+        help: "Do not link ~/.local/bin/coral to the installed binary; only Coral.app is ever linked.")
     var noLink = false
 
     func run() throws {
-        let installer = try makeInstaller(app: app, dataDir: dataDir, makeLink: !noLink)
+        let home = try CommandSupport.homeURL()
+        var layout = InstalledApp.layoutToInstall(
+            app: url(app), dataDirectory: url(dataDir), running: .running(), home: home)
+        if noLink {
+            layout = InstallLayout(app: layout.app, dataDirectory: layout.dataDirectory, makeLink: false)
+        }
+        let installer = makeInstaller(
+            layout, home: home, identity: try SigningIdentity.discoverDeveloperIdentity())
         for line in try installer.install() { print(line) }
     }
 }
@@ -37,33 +49,32 @@ struct UninstallCommand: ParsableCommand {
         abstract:
             "Remove the Coral background job and link. The policy, ledger and app bundle stay.")
 
-    @Option(name: .customLong("app"), help: "App bundle path (default: ~/Applications/Coral.app).")
+    @Option(
+        name: .customLong("app"),
+        help: "App bundle path (default: the installed app running this, else ~/Applications/Coral.app).")
     var app: String?
 
     @Option(
-        name: .customLong("data-dir"), help: "Data folder (default: ~/Library/Application Support/Coral).")
+        name: .customLong("data-dir"),
+        help: "Data folder (default: the installed app's, else ~/Library/Application Support/Coral).")
     var dataDir: String?
 
     func run() throws {
-        let installer = try makeInstaller(app: app, dataDir: dataDir, makeLink: false)
+        let home = try CommandSupport.homeURL()
+        let layout = InstalledApp.layoutToUninstall(
+            app: url(app), dataDirectory: url(dataDir), running: .running(), home: home)
+        // Nothing is signed here.
+        let installer = makeInstaller(layout, home: home, identity: .adHoc)
         for line in try installer.uninstall() { print(line) }
     }
 }
 
-private func makeInstaller(app: String?, dataDir: String?, makeLink: Bool) throws -> CoralInstaller {
-    guard let homePath = ProcessInfo.processInfo.environment["HOME"], !homePath.isEmpty else {
-        throw InstallError("the HOME environment variable is not set")
-    }
-    let home = URL(filePath: homePath)
-    let appURL = app.map { URL(filePath: $0) } ?? InstallLayout.final(home: home).app
-    let layout = InstallLayout(
-        app: appURL,
-        dataDirectory: dataDir.map { URL(filePath: $0) },
-        makeLink: makeLink)
-    // The team id comes from the certificate at install time and is never
-    // stored. Without a certificate the build is ad hoc, and install says so.
-    let identity = (try? SigningIdentity.discoverDeveloperIdentity()) ?? .adHoc
-    return CoralInstaller(
+private func url(_ path: String?) -> URL? {
+    path.map { URL(filePath: $0).absoluteURL }
+}
+
+private func makeInstaller(_ layout: InstallLayout, home: URL, identity: SigningIdentity) -> CoralInstaller {
+    CoralInstaller(
         layout: layout, home: home, sourceExecutable: ownExecutable(), identity: identity)
 }
 

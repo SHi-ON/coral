@@ -1,6 +1,7 @@
 import CoralCore
 import CoralTestSupport
 import Foundation
+import Security
 import Testing
 
 @testable import CoralMac
@@ -104,12 +105,28 @@ private struct Crash: Error {}
         #expect(!FileManager.default.fileExists(atPath: layout.backupApp.path()))
     }
 
+    @Test("The app carries a license notice for every pinned package")
+    func licenses() throws {
+        let folder = try TemporaryFolder()
+        let layout = InstallLayout.final(home: folder.url)
+        try install(layout, signer: FakeSigner(), content: "the binary", in: folder)
+        let notices = try String(
+            contentsOf: layout.app.appending(path: "Contents/Resources/Licenses.txt"), encoding: .utf8)
+
+        let resolved = URL(filePath: #filePath).deletingLastPathComponent()
+            .appending(path: "../../Package.resolved").standardized
+        let pins = try JSONSerialization.jsonObject(with: Data(contentsOf: resolved)) as? [String: Any]
+        let names = (pins?["pins"] as? [[String: Any]] ?? []).compactMap { $0["identity"] as? String }
+        #expect(!names.isEmpty)
+        for name in names { #expect(notices.lowercased().contains(name), "no notice for \(name)") }
+    }
+
     @Test("A test layout carries --data-dir as a service argument and its own label")
     func testLayoutArguments() throws {
         let folder = try TemporaryFolder()
         let data = folder.url.appending(path: "data")
-        let layout = InstallLayout.test(
-            app: folder.url.appending(path: "Coral Next.app"), dataDirectory: data)
+        let layout = InstallLayout(
+            app: folder.url.appending(path: "Coral Next.app"), dataDirectory: data, makeLink: false)
         try install(layout, signer: FakeSigner(), content: "next", in: folder)
 
         let service = try plist(
@@ -138,17 +155,51 @@ private struct Crash: Error {}
         #expect(signer.state.value.requirements == [expected, expected])
     }
 
-    @Test("The signing identity is read out of find-identity output, team included")
-    func parsingIdentity() {
+    @Test("codesign takes the team requirement as source text, not as a file name")
+    func requirementReachesCodesign() throws {
+        let folder = try TemporaryFolder()
+        let bundle = folder.url.appending(path: "tool")
+        try FileManager.default.copyItem(at: URL(filePath: "/usr/bin/true"), to: bundle)
+        // Ad hoc ("-") needs no keychain; only the requirement is the developer's.
+        let signer = CodesignSigner(identity: .developer(identity: "-", teamID: "TESTTEAM001"))
+
+        try signer.sign(bundle: bundle)
+
+        // An ad hoc signature cannot satisfy it: a refusal of the requirement, not of its syntax.
+        let error = #expect(throws: AppBundleError.self) { try signer.verifyStrict(bundle: bundle) }
+        #expect(error?.description.contains("failed to satisfy") == true, "\(error?.description ?? "")")
+    }
+
+    @Test("The signing identity is read out of find-identity output with its certificate's fingerprint")
+    func findIdentity() throws {
         let output = """
-            2 valid identities found
-              1) 0123456789ABCDEF0123456789ABCDEF01234567 "Apple Development: Example Person (TESTTEAM001)"
-              2) 89ABCDEF0123456789ABCDEF0123456789ABCDEF "Apple Development: Other Person (OTHETEAM002)"
+              1) 0123456789ABCDEF0123456789ABCDEF01234567 "Apple Development: Example Person (PERSON0001)"
+                 1 valid identities found
             """
         let parsed = SigningIdentity.parseFindIdentityOutput(output)
-        #expect(parsed?.identity == "Apple Development: Example Person (TESTTEAM001)")
-        #expect(parsed?.teamID == "TESTTEAM001")
-        #expect(SigningIdentity.parseFindIdentityOutput("no identities") == nil)
+        #expect(parsed?.fingerprint == "0123456789ABCDEF0123456789ABCDEF01234567")
+        #expect(parsed?.name == "Apple Development: Example Person (PERSON0001)")
+        #expect(SigningIdentity.parseFindIdentityOutput("     0 valid identities found") == nil)
+    }
+
+    @Test("The team is the certificate's organizational unit, not the id in its name")
+    func teamFromCertificate() throws {
+        let folder = try TemporaryFolder()
+        let file = folder.url.appending(path: "certificate.der")
+        let openssl = Process()
+        openssl.executableURL = URL(filePath: "/usr/bin/openssl")
+        openssl.arguments = [
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-outform", "DER",
+            "-keyout", folder.url.appending(path: "key.pem").path(), "-out", file.path(),
+            "-subj", "/CN=Apple Development: Example Person (PERSON0001)/OU=TESTTEAM001/O=Example",
+        ]
+        openssl.standardError = FileHandle.nullDevice
+        try openssl.run()
+        openssl.waitUntilExit()
+        let certificate = try #require(
+            SecCertificateCreateWithData(nil, try Data(contentsOf: file) as CFData))
+
+        #expect(SigningIdentity.teamID(of: certificate) == "TESTTEAM001")
     }
 
     @Test("A signing failure leaves the old app untouched and no staging behind")

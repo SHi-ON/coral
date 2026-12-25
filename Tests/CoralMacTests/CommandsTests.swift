@@ -90,7 +90,7 @@ private func fixtureRules() -> LuLuRulesFile {
         #expect(all.lines[1].hasPrefix("\(DisplayText.time(start + 60))  #\(second) block/policy "))
         #expect(all.lines[2].contains("#\(first) allow/judge"))
         #expect(all.lines[2].contains("scores=telemetry=0.05,forbidden=0.05,expected=0.90,known=0.95"))
-        #expect(all.exitCode == 0)
+        #expect(all.failures.isEmpty)
 
         #expect(try LogCommand.run(ledger: ledger, limit: 1).lines.count == 1)
 
@@ -169,7 +169,7 @@ private func fixtureRules() -> LuLuRulesFile {
         let output = try OwnerDecisionCommand.run(
             verdict: .allow, ids: [id], ledger: ledger, policy: blocked, now: start + 1)
         #expect(output.lines.isEmpty)
-        #expect(output.exitCode == 1)
+        #expect(!output.failures.isEmpty)
         #expect(output.failures.count == 1)
         #expect(output.failures[0].hasPrefix("id \(id): refused: policy blocks "))
         #expect(output.failures[0].contains("(no telemetry hosts)"))
@@ -196,7 +196,7 @@ private func fixtureRules() -> LuLuRulesFile {
         #expect(allowed.lines[0].hasPrefix("\(first): owner allow recorded for one.example:443"))
         #expect(allowed.lines[0].contains("; Coral presses it at the next alert"))
         #expect(allowed.failures == ["id 99: no such entry"])
-        #expect(allowed.exitCode == 1)
+        #expect(!allowed.failures.isEmpty)
         #expect(
             try ledger.entry(first)?.decision
                 == Decision(
@@ -265,7 +265,7 @@ private func fixtureRules() -> LuLuRulesFile {
         let unknown = try OwnerDecisionCommand.undo(
             id: 99, ledger: ledger, rules: FakeRulesSource(clock: clock))
         #expect(unknown.failures == ["id 99: no such entry"])
-        #expect(unknown.exitCode == 1)
+        #expect(!unknown.failures.isEmpty)
     }
 
     // MARK: - judge
@@ -357,9 +357,10 @@ private func fixtureRules() -> LuLuRulesFile {
                     signer: "apple")
             ],
             policy: allowAll, judge: fake, json: true, now: start, home: "/home/tester")
-        #expect(output.exitCode == 0)
-        #expect(output.notes.count == 1)
+        #expect(output.failures.isEmpty)
+        #expect(output.notes.count == 2)
         #expect(output.notes[0].contains("allow_all"))
+        #expect(output.notes[1].contains("may be decided differently"))
         #expect(!output.lines.joined(separator: "\n").contains("warning"))
         let object = try JSONSerialization.jsonObject(with: Data(output.lines[0].utf8)) as? [String: Any]
         #expect(object?["label"] as? String == "one")
@@ -381,7 +382,7 @@ private func fixtureRules() -> LuLuRulesFile {
         let failed = try await JudgeCommand.run(
             cases: [JudgeCommandCase(path: "/opt/example/tool", host: "down.example", port: 443)],
             policy: try policy(), judge: fake, json: false, now: start, home: "/home/tester")
-        #expect(failed.exitCode == 0)
+        #expect(failed.failures.isEmpty)
         #expect(failed.failures.isEmpty)
         #expect(failed.lines[0].contains("decision=leave source=fallback"))
         #expect(failed.lines[0].contains("button=none (leave alert) duration=none"))
@@ -464,5 +465,25 @@ private func fixtureRules() -> LuLuRulesFile {
         let noneText = try RulesListCommand.run(
             rules: fixtureRules(), filter: "no-such-thing", timeZone: utc)
         #expect(noneText.lines.isEmpty)
+    }
+}
+
+@Suite struct PolicyFileReadingTests {
+    @Test("S-g: a policy file of 1 MiB or more is refused")
+    func tooLarge() throws {
+        let folder = try TemporaryFolder()
+        let url = folder.url.appending(path: "policy.toml")
+        var text = Data("statement = \"invented\"\non_undecided = \"leave\"\n".utf8)
+        text.append(Data(repeating: UInt8(ascii: "#"), count: 1 << 20))
+        try text.write(to: url)
+        #expect(throws: CommandError.self) { try CommandSupport.loadPolicy(at: url, home: "/Users/ada") }
+    }
+
+    @Test("S-g: a pipe at the policy path is refused without waiting for a writer", .timeLimit(.minutes(1)))
+    func pipe() throws {
+        let folder = try TemporaryFolder()
+        let url = folder.url.appending(path: "policy.toml")
+        #expect(mkfifo(url.path(percentEncoded: false), 0o600) == 0)
+        #expect(throws: CommandError.self) { try CommandSupport.loadPolicy(at: url, home: "/Users/ada") }
     }
 }

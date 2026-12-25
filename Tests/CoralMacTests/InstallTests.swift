@@ -31,6 +31,10 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
         var registerCalls = 0
         var unregisterCalls = 0
         var failUnregister = false
+        /// The first question fails as a broken or missing program does.
+        var unusable = false
+        var failStop = false
+        var failRegister = false
     }
 
     let state = Locked(State())
@@ -40,6 +44,11 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
 
     func register() throws {
         log?.update { $0.append("register") }
+        if state.value.failRegister {
+            throw NSError(
+                domain: "FakeService", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "fake register failed"])
+        }
         state.update {
             $0.registerCalls += 1
             $0.status = $0.statusAfterRegister
@@ -59,7 +68,19 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
         }
     }
 
-    func status() -> ListenerServiceStatus { state.value.status }
+    func status() throws -> ListenerServiceStatus {
+        let value = state.value
+        if value.unusable {
+            state.update { $0.unusable = false }
+            throw ServiceBinaryUnusable("fake broken program")
+        }
+        return value.status
+    }
+
+    func stopJob() throws {
+        log?.update { $0.append("stopJob") }
+        if state.value.failStop { throw ListenerServiceError("fake job still loaded") }
+    }
 
     func openSystemSettingsLoginItems() {}
 }
@@ -312,9 +333,9 @@ private struct Crash: Error {}
         let finalLink = try linkTarget(home: home)
         let finalCounts = (finalDriver.state.value.registerCalls, finalDriver.state.value.unregisterCalls)
 
-        let next = InstallLayout.test(
+        let next = InstallLayout(
             app: home.appending(path: "Applications/Coral Next.app"),
-            dataDirectory: home.appending(path: "next-data"))
+            dataDirectory: home.appending(path: "next-data"), makeLink: false)
         let nextDriver = FakeServiceDriver()
         let second = makeInstaller(
             home: home, layout: next, driver: nextDriver,
@@ -447,5 +468,171 @@ private struct Crash: Error {}
         #expect(!FileManager.default.fileExists(atPath: layout.stagingApp.path()))
         #expect(!FileManager.default.fileExists(atPath: layout.backupApp.path()))
         #expect(try switchIsOn(home: home, layout: layout))
+        #expect(failing.state.value.registerCalls == 0)
+    }
+
+    @Test("A broken old program does not block: its job is stopped, the new one replaces it")
+    func brokenOldProgram() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        _ = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1")
+        ).install()
+        let log = Locked<[String]>([])
+        let driver = FakeServiceDriver(log: log)
+        driver.state.update {
+            $0.status = .enabled
+            $0.unusable = true
+        }
+
+        let lines = try makeInstaller(
+            home: home, layout: layout, driver: driver,
+            source: try source(in: folder, content: "v2"),
+            onStep: { step in log.update { $0.append(step.rawValue) } }
+        ).install()
+
+        #expect(try binaryText(at: layout) == "v2")
+        #expect(
+            log.value == [
+                "stagingReady", "stopJob", "oldMovedAside", "newMovedIn", "installedVerified",
+                "unregister", "register",
+            ])
+        #expect(lines.contains { $0.contains("job was stopped") })
+    }
+
+    @Test("A job that cannot be stopped either keeps the old app, with no second listener")
+    func unstoppableJob() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        _ = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1")
+        ).install()
+        let driver = FakeServiceDriver()
+        driver.state.update {
+            $0.unusable = true
+            $0.failStop = true
+        }
+        let second = makeInstaller(
+            home: home, layout: layout, driver: driver, source: try source(in: folder, content: "v2"))
+
+        #expect(throws: ListenerServiceError.self) { try second.install() }
+
+        #expect(try binaryText(at: layout) == "v1")
+        #expect(driver.state.value.registerCalls == 0)
+    }
+
+    @Test("A swap that fails after unregistering registers the job again")
+    func failedSwapRegistersAgain() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        _ = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1")
+        ).install()
+        let driver = FakeServiceDriver()
+        driver.state.update { $0.status = .enabled }
+        let second = makeInstaller(
+            home: home, layout: layout, driver: driver, source: try source(in: folder, content: "v2"),
+            onStep: { if $0 == .newMovedIn { throw Crash() } })
+
+        #expect(throws: Crash.self) { try second.install() }
+
+        #expect(driver.state.value.registerCalls == 1)
+    }
+
+    @Test(
+        "A registration that fails is named in the error, with what was done and the switch",
+        arguments: [true, false])
+    func failedRegistrationKeepsTheLines(swapFails: Bool) throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        _ = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1")
+        ).install()
+        try setSwitch(true, home: home, layout: layout)
+        let driver = FakeServiceDriver()
+        driver.state.update {
+            $0.status = .enabled
+            $0.failRegister = true
+        }
+        let second = makeInstaller(
+            home: home, layout: layout, driver: driver, source: try source(in: folder, content: "v2"),
+            onStep: { if swapFails, $0 == .newMovedIn { throw Crash() } })
+
+        let error = #expect(throws: (any Error).self) { try second.install() }
+
+        let text = String(describing: try #require(error))
+        #expect(text.contains("fake register failed"))
+        #expect(text.contains("switch unchanged: on"))
+        #expect(text.contains("policy already exists"))
+        #expect(!swapFails || text.contains("Crash"))
+    }
+}
+
+@Suite struct InstallLinkTests {
+    /// The first bytes of a program, then what its help says about it.
+    private func program(_ words: String) -> Data {
+        Data([0xCF, 0xFA, 0xED, 0xFE] + Array(words.utf8))
+    }
+
+    private func install(_ folder: TemporaryFolder) throws -> [String] {
+        let source = folder.url.appending(path: "source")
+        try program("new").write(to: source)
+        let layout = InstallLayout.final(home: folder.url)
+        return try CoralInstaller(
+            layout: layout, home: folder.url, sourceExecutable: source, identity: .adHoc,
+            signer: FakeSigner(), service: ListenerService(layout: layout, driver: FakeServiceDriver())
+        ).install()
+    }
+
+    private func link(in folder: TemporaryFolder) throws -> URL {
+        let bin = folder.url.appending(path: ".local/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        return bin.appending(path: "coral")
+    }
+
+    @Test("The older Coral at the link's place is moved aside, never over an earlier one")
+    func olderVersionMovedAside() throws {
+        let folder = try TemporaryFolder()
+        let link = try link(in: folder)
+        let older = program("Reviews new LuLu passive blocks and decides which ones to allow")
+        try older.write(to: link)
+        let earlier = link.deletingLastPathComponent().appending(path: "coral.older")
+        try Data("kept".utf8).write(to: earlier)
+
+        let lines = try install(folder)
+
+        let aside = link.deletingLastPathComponent().appending(path: "coral.older-2")
+        #expect(try Data(contentsOf: aside) == older)
+        #expect(try String(contentsOf: earlier, encoding: .utf8) == "kept")
+        #expect(lines.contains { $0.contains("moved the older Coral") && $0.contains("coral.older-2") })
+        #expect(
+            try FileManager.default.destinationOfSymbolicLink(atPath: link.path)
+                .hasSuffix("Coral.app/Contents/MacOS/coral"))
+    }
+
+    @Test(
+        "Another program there, as a file or behind a link, is left alone and nothing is installed",
+        arguments: [false, true])
+    func otherProgramKept(linked: Bool) throws {
+        let folder = try TemporaryFolder()
+        let link = try link(in: folder)
+        let other = folder.url.appending(path: "other-tool")
+        try Data("#!/bin/sh\necho other\n".utf8).write(to: linked ? other : link)
+        if linked { try FileManager.default.createSymbolicLink(at: link, withDestinationURL: other) }
+
+        #expect(throws: InstallError.self) { try install(folder) }
+
+        #expect(try String(contentsOf: link, encoding: .utf8) == "#!/bin/sh\necho other\n")
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: InstallLayout.final(home: folder.url).app.path))
     }
 }

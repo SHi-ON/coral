@@ -5,6 +5,17 @@ import Foundation
 import Testing
 
 @Suite struct CoralDoctorTests {
+    @Test("LuLu is found wherever it is installed")
+    func luluFoundByBundleID() throws {
+        let folder = try TemporaryFolder()
+        let elsewhere = folder.url.appending(path: "Applications/LuLu.app")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let preferences = folder.url.appending(path: "preferences")
+
+        #expect(SystemLuLuChecker(folder: preferences, locate: { elsewhere }).state().installed)
+        #expect(!SystemLuLuChecker(folder: preferences, locate: { nil }).state().installed)
+    }
+
     private static let now = Date(timeIntervalSince1970: 1_800_000_000)
     private static let judgePath = "/opt/example/bin/omp"
     private static let modelHost = "generativelanguage.googleapis.com"

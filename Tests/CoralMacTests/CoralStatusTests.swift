@@ -119,6 +119,28 @@ import Testing
             #expect(text(report).contains("permission: unknown (listener report is stale"))
             #expect(!text(report).contains("permission: granted"))
         }
+        let object = try json(report)
+        #expect(object["permission"] as? String == (fine ? "granted" : "unknown"))
+        #expect((object["listener"] as? [String: Any])?["stale"] as? Bool == !fine)
+    }
+
+    @Test(
+        "C14.22: status --json parses in every state",
+        arguments: ["running", "not running", "stale", "stopped", "no policy", "no ledger"])
+    func jsonInEveryState(state: String) async throws {
+        let scratch = try Scratch()
+        if state != "no policy" { try scratch.writePolicy("") }
+        try freshStatus(scratch: scratch, age: state == "stale" ? 121 : 10)
+        if state != "no ledger" { _ = try Ledger(scratch.paths.database) }
+        if state == "stopped" {
+            try JournalFile(paths: scratch.paths).saveStop(
+                StopRecord(reason: "invented", at: Self.now, pid: 4242))
+        }
+        let report = await gather(
+            scratch: scratch, sources: sources(scratch: scratch, alive: { _ in state != "not running" }))
+        let object = try json(report)
+        #expect(object["open_alerts"] as? [Any] != nil)
+        #expect((object["policy"] as? [String: Any])?["loads"] as? Bool == (state != "no policy"))
     }
 
     @Test("P23: a damaged journal is named with what to do")
