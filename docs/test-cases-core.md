@@ -327,11 +327,11 @@ Also run the fixtures in `Tests/Fixtures/`; they are the combined cases.
 | C14.23 | `judge --json` under `allow_all` | warning only on standard error |
 | C14.24 | `listen check` with open alerts | nothing changed, nothing pressed or opened, no prompt |
 | C14.25 | `permission` on a macOS without per-app trust | refuses, asks for nothing broader |
-| C14.26 | install into a temporary folder twice | same signing requirement; the team comes from the certificate |
-| C14.27 | install interrupted at each step | a working app remains; next run recovers |
-| C14.28 | install over a switched-on and a switched-off installation; fresh install | switch kept; off, and the policy has `on_undecided = "leave"` |
-| C14.29 | install with `--app`, `--data-dir`, `--no-link` | the installation in use is untouched |
-| C14.30 | ad hoc signature, switched on | acting refused and reported |
+| C14.26 | install into a temporary folder twice; two certificates of one team, renewed included, in any order; `--signing-identity` | same signing requirement; the team comes from the certificate; the one that expires last, then the smallest fingerprint; the named one. Refused, nothing changed: several teams on a first install without the option; an unknown fingerprint; another team than the installed app's; no certificate of its team (expired, say) |
+| C14.27 | install interrupted at each step, then run again, also with no usable identity; a new app that would not keep the old one's access: ad hoc over signed, another team, unmet designated requirement either way, unreadable or unrelated old app | a working app remains; next run recovers and registers its job before it chooses an identity. Refused before unregistering: old app, job and link stay |
+| C14.28 | install over a switched-on and a switched-off installation; fresh install | switch, stop, history and journal kept; fresh: off, and the policy has `on_undecided = "leave"` |
+| C14.29 | install with `--app`, `--data-dir`, `--no-link` | the installation in use is untouched and no link is made; the policy file is shared |
+| C14.30 | ad hoc signature, switched on; ad hoc copy replaced by a signed one; install with no identity and no signed app | acting refused and reported; replaced; ad hoc with a warning |
 | C14.31 | one notification per occurrence: permission lost, stopped, judge outage, LuLu restart, policy refused | exactly one each |
 | C14.32 | record lines | typed fields; rotation at 5 MB keeps one old file |
 | C14.33 | `uninstall` | job and link removed, policy and ledger kept |

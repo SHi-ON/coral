@@ -517,20 +517,41 @@ Each check prints `ok: …` or `problem: … - fix: …`; any problem exits 1 wi
 
 ### 8.11 `install`
 
-`coral install [--app <path>] [--data-dir <path>] [--no-link]`.
+`coral install [--app <path>] [--data-dir <path>] [--no-link] [--signing-identity <fingerprint>]`.
+
+First, finish an interrupted update: recover the swap (`spec-live.md` §11) and register the job of the app that is there again: `an earlier update had been interrupted; recovered the app`, then the job line. This happens before the signing identity is chosen, so a refusal below does not leave that app without its job.
+
+**Prior installation:** the app at the target path, else the backup of an interrupted swap. An app that is not there is none. An app that is there must pass a strict signature check and carry the identifier `com.shi-on.coral`, else `install` stops. It is *signed* when its signature is not ad hoc; its **team** is the organizational unit of its leaf certificate, and a signed app that names no team stops `install`. A certificate that has expired since it signed the app does not make the app invalid.
+
+**Signing identity:** the candidates are the identities that `security find-identity -v -p codesigning` lists (valid only) and whose certificate name starts with `Apple Development:`. The team of each is the certificate's organizational unit, never the text in parentheses of its name; a candidate whose certificate or team cannot be read stops `install`. In this order:
+
+1. `--signing-identity <fingerprint>`: the 40 hex digits of a candidate, any letter case. Anything else is refused, and so is a candidate of another team than the signed prior installation's.
+2. A signed prior installation: the candidates of its team, a renewed certificate included. None is refused; there is no fall back to another team or to ad hoc.
+3. No signed prior installation and no candidate: ad hoc, with a warning.
+4. No signed prior installation and candidates of one team: that team.
+5. No signed prior installation and candidates of several teams: refused; the message lists each fingerprint and team and asks for `--signing-identity`.
+
+Of several certificates of one team the one that expires last is used, then the smallest fingerprint. Names, teams and fingerprints are only printed to the person installing; none is stored by Coral or written to its logs.
 
 1. Write the default policy if missing (never overwrite): `installed default policy at P` or `policy already exists at P; leaving it unchanged`. The default has `on_undecided = "leave"`.
 2. Build the app bundle beside the old one, sign it, check it, then swap by rename; recover an interrupted earlier swap first (`spec-live.md` §11).
-3. Unregister the job before replacing the app, register from the installed app.
+3. Check that the new bundle may replace the old one (below), then unregister the job, replace the app and register from the installed app.
 4. Link `~/.local/bin/coral` to the binary unless `--no-link`; only an app named `Coral.app` gets the link. A program there that is recognized as Coral (the older version or this one) is replaced, a regular file after moving it to `coral.older` (then `coral.older-2`, …) with a message. Anything else stays, and `install` stops before changing anything.
 
-The switch keeps the state it had; a new installation is off. A saved stop survives. With `--app` and `--data-dir` a version under test is installed without touching the one in use, and its job gets the same data folder.
+**Replacement check:** after the new bundle is built and before the job is unregistered, the old app and the new one are checked strictly, both must carry the identifier `com.shi-on.coral`, and:
+
+- old signed: the new one must be signed, of the same team, and each must satisfy the other's designated requirement (what macOS holds the permission to);
+- old ad hoc (a development copy): any verified new Coral bundle replaces it.
+
+A refusal, or a signature that cannot be read, removes the new bundle and leaves the old app, its job and its link as they were. An app that fails this check, an older differently signed one included, is never deleted by `install`: replacing it is the owner's move, after a backup.
+
+The switch keeps the state it had; a new installation is off. A saved stop survives; history and the press journal are not touched. With `--app` and `--data-dir` a version under test is installed without touching the one in use, and its job gets the same data folder. `--data-dir` moves Coral's data and log only: every installation of a user reads the same policy file.
 
 An installed app reads its own path, job and data folder from its bundle, so its commands need no option. A plain build means the final app. Commands that only read or correct records never create the data folder.
 
 ### 8.12 `uninstall`
 
-Unregisters the job, removes it and the link; prints that the policy and ledger are kept. The app bundle stays.
+Unregisters the job, removes it and the link; prints that the policy and ledger are kept. The app bundle stays, so a later `install` treats it as the prior installation (§8.11).
 
 ### 8.13 `rules list [FILTER] [--json]`
 
@@ -569,7 +590,7 @@ The guide for owners is `docs/policy.md`. None of these presses, records or touc
 | `~/Applications/Coral.app`, `~/.local/bin/coral` | App, link to its binary |
 | `/Library/Objective-See/LuLu/rules.plist` | Read only |
 
-`Sources/CoralCore/Version.swift` is the only source of the version. It starts at 0.2.0, every commit raises PATCH, the release is 0.3.0.
+`Sources/CoralCore/Version.swift` is the only source of the version; `--version` and the app's `Info.plist` come from it. It starts at 0.2.0, every commit raises PATCH, the release is 0.3.0. A version says nothing about signing: an update to any version passes the replacement check of §8.11.
 
 ## 10. Package
 
