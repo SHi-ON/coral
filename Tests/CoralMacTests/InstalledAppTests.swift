@@ -9,14 +9,14 @@ import Testing
         let folder: TemporaryFolder
         let next: InstallLayout
         var home: URL { folder.url }
-        var data: URL { folder.url.appending(path: "next-data") }
+        var data: URL { folder.url.appending(path: "pebble-data") }
 
         /// A test version installed the way `install` builds it.
         init() throws {
             folder = try TemporaryFolder()
             next = InstallLayout(
-                app: folder.url.appending(path: "Applications/Coral Next.app"),
-                dataDirectory: folder.url.appending(path: "next-data"), makeLink: false)
+                app: folder.url.appending(path: "Applications/Pebble Cove.app"),
+                dataDirectory: folder.url.appending(path: "pebble-data"), makeLink: false)
             try AppBundleInstaller(layout: next, signer: CodesignSigner(identity: .adHoc))
                 .install(sourceExecutable: URL(filePath: "/usr/bin/true"))
         }
@@ -40,7 +40,7 @@ import Testing
         let installed = try #require(InstalledApp.containing(executable: link))
         let context = try CommandContext.build(dataDirectory: nil, installed: installed)
 
-        #expect(context.layout.app.lastPathComponent == "Coral Next.app")
+        #expect(context.layout.app.lastPathComponent == "Pebble Cove.app")
         #expect(context.layout.serviceLabel == world.next.serviceLabel)
         #expect(context.paths.data.path == world.data.path)
         let paths = CommandSupport.paths(home: world.home, dataDirectory: nil, installed: installed)

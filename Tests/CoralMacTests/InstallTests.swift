@@ -334,8 +334,8 @@ private struct Crash: Error {}
         let finalCounts = (finalDriver.state.value.registerCalls, finalDriver.state.value.unregisterCalls)
 
         let next = InstallLayout(
-            app: home.appending(path: "Applications/Coral Next.app"),
-            dataDirectory: home.appending(path: "next-data"), makeLink: false)
+            app: home.appending(path: "Applications/Pebble Cove.app"),
+            dataDirectory: home.appending(path: "pebble-data"), makeLink: false)
         let nextDriver = FakeServiceDriver()
         let second = makeInstaller(
             home: home, layout: next, driver: nextDriver,
@@ -352,7 +352,7 @@ private struct Crash: Error {}
 
         #expect(try binaryText(at: next) == "next")
         #expect(try switchIsOn(home: home, layout: next) == false)
-        #expect(next.serviceLabel == "com.shi-on.coral.listener-coral-next")
+        #expect(next.serviceLabel == "com.shi-on.coral.listener-pebble-cove")
         let plistData = try Data(
             contentsOf: next.app.appending(
                 path: "Contents/Library/LaunchAgents/\(next.servicePlistName)"))

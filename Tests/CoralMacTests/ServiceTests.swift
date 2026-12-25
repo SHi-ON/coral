@@ -200,7 +200,7 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
         let data = URL(filePath: "/Users/someone/test-data")
         let test = ListenerServicePlist.dictionary(
             layout: InstallLayout(
-                app: URL(filePath: "/Users/someone/Applications/Coral Next.app"),
+                app: URL(filePath: "/Users/someone/Applications/Pebble Cove.app"),
                 dataDirectory: data, makeLink: false))
         #expect(test["ProgramArguments"] as? [String] == ["coral", "listen", "--data-dir", data.path()])
         #expect(test["StandardOutPath"] == nil)
@@ -212,7 +212,7 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
         let home = URL(filePath: "/Users/someone")
         let final = InstallLayout.final(home: home)
         let test = InstallLayout(
-            app: home.appending(path: "Applications/Coral Next.app"),
+            app: home.appending(path: "Applications/Pebble Cove.app"),
             dataDirectory: home.appending(path: "test-data"), makeLink: false)
 
         #expect(final.app.path() != test.app.path())
@@ -221,7 +221,7 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
         #expect(final.makeLink)
         #expect(!test.makeLink)
         #expect(final.serviceLabel == "com.shi-on.coral.listener")
-        #expect(test.serviceLabel == "com.shi-on.coral.listener-coral-next")
+        #expect(test.serviceLabel == "com.shi-on.coral.listener-pebble-cove")
         #expect(final.serviceLabel != test.serviceLabel)
         #expect(final.servicePlistName != test.servicePlistName)
         #expect(final.serviceArguments == ["listen"])

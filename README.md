@@ -147,7 +147,7 @@ presses anything, and `coral doctor` reports it. Add the certificate and run ins
 ### 3. Get the code
 
 ```sh
-git clone https://github.com/SHi-ON/coral.git
+git clone https://github.com/Aureuma/coral.git
 cd coral
 ```
 

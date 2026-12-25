@@ -126,12 +126,12 @@ private struct Crash: Error {}
         let folder = try TemporaryFolder()
         let data = folder.url.appending(path: "data")
         let layout = InstallLayout(
-            app: folder.url.appending(path: "Coral Next.app"), dataDirectory: data, makeLink: false)
+            app: folder.url.appending(path: "Pebble Cove.app"), dataDirectory: data, makeLink: false)
         try install(layout, signer: FakeSigner(), content: "next", in: folder)
 
         let service = try plist(
             at: layout.app.appending(path: "Contents/Library/LaunchAgents/\(layout.servicePlistName)"))
-        #expect(service["Label"] as? String == "com.shi-on.coral.listener-coral-next")
+        #expect(service["Label"] as? String == "com.shi-on.coral.listener-pebble-cove")
         #expect(
             service["ProgramArguments"] as? [String]
                 == ["coral", "listen", "--data-dir", data.path()])
