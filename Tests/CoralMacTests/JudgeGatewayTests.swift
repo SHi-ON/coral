@@ -86,10 +86,15 @@ private struct Rig {
     let binary: URL
     let gateway: JudgeGateway
 
+    /// Without a `waitLimit` or a clock of its own the gateway runs on a clock nobody moves: no
+    /// request times out, however long the fake takes to start on a loaded machine.
     init(
-        waitLimit: Duration = .seconds(2), idleLimit: Duration = .seconds(600),
-        clock: any MonotonicClock = SystemMonotonicClock(), timeoutSeconds: Int? = nil
+        waitLimit: Duration? = nil, idleLimit: Duration = .seconds(600),
+        clock given: (any MonotonicClock)? = nil, timeoutSeconds: Int? = nil
     ) throws {
+        let clock: any MonotonicClock =
+            given ?? (waitLimit == nil ? FakeClock() : SystemMonotonicClock())
+        let waitLimit = waitLimit ?? .seconds(2)
         folder = try TemporaryFolder()
         home = folder.url.appending(path: "home")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -367,6 +372,57 @@ struct JudgeGatewayTests {
         await rig.gateway.shutdown()
     }
 
+    /// A judge call to a gateway whose start the test holds back, on a clock only the test moves.
+    private func slowStart(_ rig: Rig) async throws -> Task<[JudgeOutcome], Never> {
+        try Data().write(to: rig.home.appending(path: "hold-banner"))
+        let gateway = rig.gateway
+        let call = Task { await gateway.judge([judgeQuery()]) }
+        try #require(await rig.waitUntil { !rig.pids().isEmpty })
+        return call
+    }
+
+    private func finishStart(_ rig: Rig) throws {
+        try FileManager.default.removeItem(at: rig.home.appending(path: "hold-banner"))
+    }
+
+    @Test("the gateway's start does not count against the wait for its answer")
+    func startIsNotCounted() async throws {
+        let clock = FakeClock()
+        let rig = try Rig(waitLimit: .seconds(7), clock: clock)
+        try rig.setMode("answer")
+        let call = try await slowStart(rig)
+        clock.advance(by: .seconds(8))
+        try finishStart(rig)
+        #expect(scores(of: await call.value[0]) != nil)
+        await rig.gateway.shutdown()
+    }
+
+    @Test("an alert waits at most 10 s for a start and an answer together")
+    func startAndAnswerTogether() async throws {
+        let clock = FakeClock()
+        let rig = try Rig(waitLimit: .seconds(7), clock: clock)
+        try rig.setMode("hang")
+        let call = try await slowStart(rig)
+        clock.advance(by: .seconds(8))
+        try finishStart(rig)
+        try #require(await rig.waitUntil { !rig.requests().isEmpty })
+        clock.advance(by: .seconds(2))
+        #expect(failedText(of: await call.value[0]) == "judge timed out after 10s")
+        await rig.gateway.shutdown()
+    }
+
+    @Test("a gateway that never gets ready fails the alert after 10 s and is ended")
+    func neverReady() async throws {
+        let clock = FakeClock()
+        let rig = try Rig(waitLimit: .seconds(7), clock: clock)
+        let call = try await slowStart(rig)
+        clock.advance(by: .seconds(10))
+        #expect(failedText(of: await call.value[0]) == "judge timed out after 10s")
+        #expect(rig.requests().isEmpty)
+        #expect(await rig.waitUntil { rig.pids().allSatisfy { !processAlive($0) } })
+        await rig.gateway.shutdown()
+    }
+
     @Test("C10.13 F16 process half: a missing judge fails fast each time and answers once installed")
     func missingThenInstalled() async throws {
         let rig = try Rig()
@@ -386,7 +442,7 @@ struct JudgeGatewayTests {
 
     @Test("C10.14: exiting before answering is a failure, after one resend")
     func exitsBeforeAnswering() async throws {
-        let rig = try Rig(waitLimit: .seconds(2))
+        let rig = try Rig()
         try rig.setMode("exitAtStart")
         let outcomes = await rig.gateway.judge([judgeQuery()])
         try #require(failedText(of: outcomes[0])?.contains("exited") == true)
@@ -397,7 +453,7 @@ struct JudgeGatewayTests {
 
     @Test("C10.7: a child holding the pipes dies with its process group, the caller returns on time")
     func childHoldingPipes() async throws {
-        let rig = try Rig(waitLimit: .seconds(2))
+        let rig = try Rig()
         try rig.setMode("exitWithChild")
         let outcomes = await rig.gateway.judge([judgeQuery()])
         try #require(failedText(of: outcomes[0])?.contains("exited") == true)

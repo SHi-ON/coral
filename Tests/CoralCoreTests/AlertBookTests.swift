@@ -288,6 +288,161 @@ private struct Driver {
 }
 
 @Suite struct AlertBookTests {
+    /// What `status` says about one open alert: `given` sets how things go before the alert shows,
+    /// `then` changes them afterwards.
+    fileprivate struct ReasonCase: Sendable, CustomTestStringConvertible {
+        let testDescription: String
+        let expected: String
+        var policy = "pol1"
+        var given: @Sendable (inout Driver) -> Void = { _ in }
+        var then: @Sendable (inout Driver, WindowToken) -> Void = { _, _ in }
+    }
+
+    private static let loadPolicy: @Sendable (inout Driver, WindowToken) -> Void = { d, _ in
+        d.send(.policyChanged(PolicyStatus(fingerprint: "pol1")))
+        d.pump()
+    }
+
+    private static func row(
+        _ name: String, _ expected: String, policy: String = "pol1",
+        given: @escaping @Sendable (inout Driver) -> Void = { _ in },
+        then: @escaping @Sendable (inout Driver, WindowToken) -> Void = { _, _ in }
+    ) -> ReasonCase {
+        ReasonCase(testDescription: name, expected: expected, policy: policy, given: given, then: then)
+    }
+
+    fileprivate static let reasonCases: [ReasonCase] = [
+        row("no policy yet", "no policy is loaded", policy: ""),
+        row(
+            "policy arrives, deciding", "deciding", policy: "", given: { $0.holdDecides = true },
+            then: loadPolicy),
+        row(
+            "policy arrives, judge asked", "the judge was asked", policy: "",
+            given: {
+                $0.wantJudge = true
+                $0.holdJudges = true
+            }, then: loadPolicy),
+        row(
+            "policy stops loading", "the policy does not load: broken",
+            then: { d, _ in d.send(.policyChanged(PolicyStatus(fingerprint: "pol1", problem: "broken"))) }),
+        row(
+            "verification fails", "not verified: busy",
+            given: { $0.verifyHook = { _ in .unverified("busy", process: nil) } }),
+        row(
+            "verification recovers", "deciding",
+            given: {
+                $0.verifyScript = [.unverified("busy", process: nil)]
+                $0.holdDecides = true
+            }, then: { d, _ in d.tick(seconds: 1) }),
+        row(
+            "judge failed", "judge failed: gateway down",
+            given: {
+                $0.wantJudge = true
+                $0.judgeAnswers = [.failed("down")]
+            }),
+        row(
+            "judge asked again", "the judge was asked",
+            given: {
+                $0.wantJudge = true
+                $0.holdJudges = true
+            },
+            then: { d, _ in
+                d.releaseJudge([.failed("down")])
+                d.tick(seconds: 2)
+            }),
+        row("press out", "pressing Allow"),
+        row(
+            "owner is busy", "you are using the mouse or the alert",
+            then: { d, _ in d.reportManualPress(.notPressed(.held(.pointerMoved))) }),
+        row(
+            "stopped with a decision", "Coral is stopped: invented",
+            then: { d, _ in
+                d.send(.stopChanged(reason: "invented"))
+                d.reportManualPress(.notPressed(.busy))
+                d.tick(seconds: 1)
+                d.send(.policyChanged(PolicyStatus(fingerprint: "pol2")))
+                d.pump()
+            }),
+        row(
+            "stop cleared", "pressing Allow",
+            then: { d, _ in
+                d.send(.stopChanged(reason: "invented"))
+                d.reportManualPress(.notPressed(.changed("invented")))
+                d.send(.policyChanged(PolicyStatus(fingerprint: "pol2")))
+                d.pump()
+                d.send(.stopChanged(reason: nil))
+                d.pump()
+            }),
+        row("locked", "the screen is locked", then: { d, _ in d.send(.session(.locked)) }),
+        row(
+            "unlocked again", "pressing Allow",
+            then: { d, _ in
+                d.send(.session(.locked))
+                d.send(.session(.usable))
+                d.pump()
+            }),
+        row(
+            "permission lost", "no permission for LuLu",
+            then: { d, _ in
+                d.listOverride = .failure(.noPermission)
+                d.tick(seconds: 1)
+            }),
+        row(
+            "unreadable", "not readable: invented", given: { $0.holdDecides = true },
+            then: { d, w in
+                d.readMode[w] = .reading(.unreadable(w, "invented"))
+                d.tick(seconds: 1)
+            }),
+        row(
+            "readable again", "deciding", given: { $0.holdDecides = true },
+            then: { d, w in
+                d.readMode[w] = .reading(.unreadable(w, "invented"))
+                d.tick(seconds: 1)
+                d.readMode[w] = nil
+                d.tick(seconds: 1)
+            }),
+        row(
+            "program ended", "the program has ended", given: { $0.holdDecides = true },
+            then: { d, _ in
+                d.exited.insert(4242)
+                d.tick(seconds: 1)
+            }),
+        row(
+            "details closed by the owner", "details closed",
+            given: { $0.holdDecides = true },
+            then: { d, w in
+                d.collapsed[w] = (name: "tool", endpoint: "example.com")
+                d.tick(seconds: 1)
+            }),
+    ]
+
+    @Test("status says why an open alert is open now", arguments: reasonCases)
+    fileprivate func openReasonFollowsState(_ row: ReasonCase) {
+        var d = Driver()
+        row.given(&d)
+        d.start(policy: row.policy)
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.tick(seconds: 1)
+        row.then(&d, w)
+        #expect(d.summary(w)?.standing == .open)
+        #expect(d.summary(w)?.reason == row.expected)
+    }
+
+    @Test("A cause that stays is logged once, not at every tick")
+    func oneNotePerChange() {
+        var d = Driver()
+        d.autoPress = .notPressed(.held(.pointerMoved))
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        for _ in 0..<10 { d.tick(seconds: 1) }
+        #expect(d.presses.count > 5)
+        let notes = d.allEffects.compactMap { if case .note(_, let why) = $0 { why } else { nil } }
+        #expect(notes.filter { $0 == "you are using the mouse or the alert" }.count == 1)
+        #expect(notes.count <= 5, "\(notes)")
+    }
+
     @Test func decidedAllowIsPressedAndConfirmed() {
         var d = Driver()
         d.autoPress = .confirmed(savedRuleID: "rule-1")
@@ -1124,6 +1279,60 @@ private struct Driver {
         #expect(forgets.count == 1)
     }
 
+    @Test func aPressedMarkStaysUntilItsWindowIsGone() {
+        var d = Driver()
+        d.start()
+        d.autoPress = .confirmed(savedRuleID: "rule")
+        let w = token(1)
+        let first = makeSnapshot(w, stamp: "10:00:01")
+        let second = makeSnapshot(w, stamp: "10:00:02")
+        d.addWindow(w, snapshot: first)
+        for _ in 0..<2 { d.tick(seconds: 1) }
+        d.snapshots[w] = second
+        for _ in 0..<3 { d.tick(seconds: 1) }
+        d.snapshots[w] = first
+        for _ in 0..<3 { d.tick(seconds: 1) }
+        #expect(d.presses.map(\.snapshot.id) == [first.id, second.id])
+        #expect(d.standing(w) == .pressed)
+        func forgotten() -> [String] {
+            d.allEffects.compactMap {
+                if case .forgetPressed(let mark) = $0 { mark.fingerprint } else { nil }
+            }
+        }
+        #expect(forgotten().isEmpty)
+        d.windows = []
+        d.readMode[w] = .invalid
+        for _ in 0..<7 { d.tick(seconds: 1) }
+        #expect(d.summary(w) == nil)
+        #expect(Set(forgotten()) == [first.id.fingerprint, second.id.fingerprint])
+        #expect(forgotten().count == 2)
+    }
+
+    @Test func onlyAnotherShownTextInAPressedWindowIsNeverPressedAgain() {
+        var d = Driver()
+        d.start()
+        d.autoPress = .confirmed(savedRuleID: "rule")
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        for _ in 0..<2 { d.tick(seconds: 1) }
+        d.snapshots[w] = makeSnapshot(w, host: "other.example")
+        for _ in 0..<4 { d.tick(seconds: 1) }
+        #expect(d.presses.count == 1)
+        #expect(d.standing(w) == .open)
+        #expect(d.summary(w)?.reason == "already pressed; only what it shows changed, so never again")
+        // Also after a new policy.
+        d.send(.policyChanged(PolicyStatus(fingerprint: "pol2")))
+        for _ in 0..<3 { d.tick(seconds: 1) }
+        #expect(d.presses.count == 1)
+        // Another window is judged on its own, and so is another time stamp in this one.
+        d.addWindow(token(2), snapshot: makeSnapshot(token(2), host: "other.example"))
+        for _ in 0..<2 { d.tick(seconds: 1) }
+        #expect(d.presses.count == 2)
+        d.snapshots[w] = makeSnapshot(w, host: "other.example", stamp: "10:00:02")
+        for _ in 0..<3 { d.tick(seconds: 1) }
+        #expect(d.presses.count == 3)
+    }
+
     @Test func identicalTwinsShareJudgeAndPressSeparately() {
         var d = Driver()
         d.wantJudge = true
@@ -1301,6 +1510,43 @@ private struct Driver {
         #expect(d.records(for: w).filter { $0.outcome == .pressed(.allow) }.count == 1)
     }
 
+    @Test(arguments: ["the policy", "the switch", "an owner decision"], ["held", "busy"])
+    func aChangeDuringAHinderedPressIsWorkedOutAgainAtOnce(change: String, hindrance: String) {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.tick(seconds: 1)
+        #expect(d.manualPresses.count == 1)
+        let before = (d.allEffects.verifyTickets.count, d.allEffects.decideTickets.count)
+        switch change {
+        case "the policy": d.send(.policyChanged(PolicyStatus(fingerprint: "pol2")))
+        case "the switch":
+            d.send(.switchChanged(on: false))
+            d.send(.switchChanged(on: true))
+        default: d.send(.ownerDecisionsChanged(revision: 9))
+        }
+        // No tick: the report alone takes it up again.
+        d.reportManualPress(.notPressed(hindrance == "held" ? .held(.pointerMoved) : .busy))
+        #expect(d.allEffects.verifyTickets.count == before.0 + 1)
+        #expect(d.allEffects.decideTickets.count == before.1 + 1)
+        #expect(d.manualPresses.count == 1)
+    }
+
+    @Test("a watch held in memory survives a journal taken up again without it")
+    func aLoadedJournalNeverDropsAHeldWatch() {
+        var d = Driver()
+        let watch = Watch(
+            operation: "op-held", path: "/opt/invented/tool", ruleIDsBefore: [],
+            until: Date(timeIntervalSince1970: 1_900_000_000))
+        d.start(journal: JournalState(watches: [watch]))
+        d.send(.journalDamaged("invented damage"))
+        d.send(.journalLoaded(JournalState()))
+        d.watchResult = .ruleAppeared("late-rule")
+        d.tick(seconds: 6)
+        #expect(d.book.stopReason?.contains("late-rule") == true)
+    }
+
     @Test func pressOwnerRuleLeavesAndEndedRefusalNeverRetries() {
         var d = Driver()
         d.start()
@@ -1323,9 +1569,111 @@ private struct Driver {
         e.tick(seconds: 75)
         #expect(e.manualPresses.count == 1)
         #expect(e.manualPresses[0].purpose == .closeEnded)
-        e.reportManualPress(.notPressed(.refused("invented disabled control")))
+        e.reportManualPress(.notPressed(.ownerRule("your permanent allow")))
         e.tick(seconds: 30)
         #expect(e.presses.count == 1)
+    }
+
+    @Test func aRefusalBeforeTheButtonLeavesTheAlertOpenAndTriesAgain() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.tick(seconds: 1)
+        d.reportManualPress(.notPressed(.refused("no Remote Endpoint menu item")))
+        #expect(d.standing(w) == .open)
+        #expect(d.summary(w)?.reason == "a control refused: no Remote Endpoint menu item")
+        #expect(d.records(for: w).isEmpty)
+        d.tick(seconds: 1)
+        #expect(d.presses.count == 2)
+    }
+
+    @Test func aRefusedCloseOfAnEndedProgramIsTriedAgainAtThePace() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.exited.insert(4242)
+        d.tick(seconds: 1)
+        d.tick(seconds: 1)
+        d.tick(seconds: 75)
+        d.reportManualPress(.notPressed(.refused("the Once duration did not take")))
+        #expect(d.presses.count == 1)
+        d.tick(seconds: 5)
+        #expect(d.presses.count == 2)
+        #expect(d.presses[1].purpose == .closeEnded)
+    }
+
+    @Test func aDisabledControlHoldsThePressUntilAReadingShowsItEnabled() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        var snapshot = makeSnapshot(w)
+        snapshot.disabled = [.allow]
+        d.addWindow(w, snapshot: snapshot)
+        d.tick(seconds: 1)
+        d.tick(seconds: 1)
+        #expect(d.presses.isEmpty)
+        #expect(d.standing(w) == .open)
+        #expect(d.summary(w)?.reason == "the Allow button is disabled")
+        #expect(d.records(for: w).isEmpty)
+        snapshot.disabled = [.block]
+        d.snapshots[w] = snapshot
+        d.tick(seconds: 1)
+        #expect(d.presses.count == 1)
+    }
+
+    @Test func aDecisionHeldByADisabledControlIsNotMadeAgain() {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        var snapshot = makeSnapshot(w)
+        snapshot.disabled = [.allow]
+        d.wantJudge = true
+        d.addWindow(w, snapshot: snapshot)
+        for _ in 0..<3 { d.tick(seconds: 1) }
+        let asked = (d.allEffects.judgeTickets.count, d.allEffects.decideTickets.count)
+        #expect(asked.0 == 1)
+        for _ in 0..<10 { d.tick(seconds: 61) }
+        #expect((d.allEffects.judgeTickets.count, d.allEffects.decideTickets.count) == asked)
+        d.snapshots[w] = makeSnapshot(w)
+        for _ in 0..<2 { d.tick(seconds: 1) }
+        #expect(d.presses.count == 1)
+        #expect((d.allEffects.judgeTickets.count, d.allEffects.decideTickets.count) == asked)
+    }
+
+    @Test(arguments: ["a new reading", "the policy", "the switch", "an owner decision", "five minutes"])
+    func threeRefusalsRestTheControls(until: String) {
+        var d = Driver()
+        d.start()
+        let w = token(1)
+        d.addWindow(w, snapshot: makeSnapshot(w))
+        d.autoPress = .notPressed(.refused("no such item"))
+        for _ in 0..<60 { d.tick(seconds: 1) }
+        #expect(d.presses.count == 3)
+        #expect(d.standing(w) == .open)
+        let rested = "a control refused: no such item; refused 3 times in a row"
+        #expect(d.summary(w)?.reason.hasPrefix(rested) == true)
+        // Another alert goes on meanwhile.
+        d.autoPress = .confirmed(savedRuleID: "rule")
+        d.addWindow(token(2), snapshot: makeSnapshot(token(2), pid: 5000))
+        for _ in 0..<3 { d.tick(seconds: 1) }
+        #expect(d.presses.count == 4)
+        #expect(d.standing(token(2)) == .pressed)
+        switch until {
+        case "a new reading":
+            var changed = makeSnapshot(w)
+            changed.duration = .once
+            d.snapshots[w] = changed
+        case "the policy": d.send(.policyChanged(PolicyStatus(fingerprint: "pol2")))
+        case "the switch":
+            d.send(.switchChanged(on: false))
+            d.send(.switchChanged(on: true))
+        case "an owner decision": d.send(.ownerDecisionsChanged(revision: 9))
+        default: d.moveClock(seconds: 241)
+        }
+        for _ in 0..<3 { d.tick(seconds: 1) }
+        #expect(d.presses.count == 5)
     }
 
     @Test func pressMenuStuckStopsWithoutRecord() {
@@ -2011,4 +2359,358 @@ private struct RandomRun {
 func randomSimulation(seed: Int) {
     var run = RandomRun(seed: UInt64(seed))
     run.run()
+}
+
+// MARK: - Every outcome with every event (F46)
+
+/// Where the one alert stands before an event arrives.
+private enum Outcome: CaseIterable {
+    case open, pressing, pressed, gone
+    case leftDecided, leftSwitchedOff, leftNoEndpoint, leftOwnerRule, leftProcessChanged, leftUnclearTwin
+
+    var standing: AlertStanding? {
+        switch self {
+        case .open, .pressing: .open
+        case .pressed: .pressed
+        case .gone: nil
+        case .leftDecided: .left(.decided("unsure"))
+        case .leftSwitchedOff: .left(.switchedOff)
+        case .leftNoEndpoint: .left(.noEndpoint)
+        case .leftOwnerRule: .left(.ownerRule("invented"))
+        case .leftProcessChanged: .left(.processChanged)
+        case .leftUnclearTwin: .left(.unclearTwin)
+        }
+    }
+
+    var isLeft: Bool {
+        switch self {
+        case .open, .pressing, .pressed, .gone: false
+        default: true
+        }
+    }
+}
+
+/// What an event is allowed to do to an alert.
+private enum Change {
+    /// The standing stays as it is.
+    case nothing
+    /// A new basis: a left alert is taken up again, except for the reasons that never are.
+    case reopens
+    /// The window is proven gone.
+    case goes
+    /// The window shows another alert now.
+    case replaced
+}
+
+private struct TableEvent: Sendable, CustomTestStringConvertible {
+    let testDescription: String
+    let change: Change
+    /// A result nobody is waiting for: no effect at all.
+    var stale = false
+    let send: @Sendable (inout Driver, WindowToken) -> Void
+}
+
+private func tableEvent(
+    _ name: String, _ change: Change, stale: Bool = false,
+    _ send: @escaping @Sendable (inout Driver, WindowToken) -> Void
+) -> TableEvent {
+    TableEvent(testDescription: name, change: change, stale: stale, send: send)
+}
+
+private func tableSnapshot(_ outcome: Outcome, _ window: WindowToken) -> AlertSnapshot {
+    guard outcome == .leftNoEndpoint else { return makeSnapshot(window) }
+    var snapshot = makeSnapshot(window, host: "unknown")
+    snapshot.endpoint.address = nil
+    return snapshot
+}
+
+private func tableDriver(_ outcome: Outcome) -> (Driver, WindowToken) {
+    var d = Driver()
+    let w = token(1)
+    let snapshot = tableSnapshot(outcome, w)
+    var journal = JournalState()
+    switch outcome {
+    case .open: d.holdDecides = true
+    case .pressed: d.autoPress = .confirmed(savedRuleID: "rule-1")
+    case .leftDecided:
+        d.decideScript = [.decided(Decision(verdict: .leave, source: .judge, reason: "unsure"))]
+    case .leftOwnerRule: d.pressScript = [.notPressed(.ownerRule("invented"))]
+    case .leftProcessChanged:
+        d.verifyScript = [
+            .startedAfterAlert(ProcessIdentity(pid: 4242, startSeconds: 900, startMicroseconds: 0))
+        ]
+    case .leftUnclearTwin:
+        journal.pressed = [PressedMark(lulu: lulu1, fingerprint: snapshot.id.fingerprint)]
+    case .pressing, .gone, .leftSwitchedOff, .leftNoEndpoint: break
+    }
+    if outcome == .gone { d.holdDecides = true }
+    d.start(switchOn: outcome != .leftSwitchedOff, journal: journal)
+    d.addWindow(w, snapshot: snapshot)
+    d.tick(seconds: 1)
+    if outcome == .gone {
+        d.windows = []
+        d.tick(seconds: 1)
+        d.tick(seconds: 6)
+    }
+    return (d, w)
+}
+
+private func staleTickets(_ d: Driver, _ window: WindowToken) -> [Ticket] {
+    let id = d.book.alerts.first?.id ?? .collapsed(window)
+    return [
+        Ticket(alert: id, generation: 987_654, policy: "pol1"),
+        Ticket(alert: id, generation: 1, policy: "pol0"),
+    ]
+}
+
+private func sendStale(_ event: @escaping @Sendable (Ticket) -> Event)
+    -> @Sendable (
+        inout Driver, WindowToken
+    ) -> Void
+{
+    { d, w in for ticket in staleTickets(d, w) { d.send(event(ticket)) } }
+}
+
+private func sendList(
+    _ d: inout Driver, windows: [WindowToken], complete: Bool = true, alertOnScreen: Bool? = nil,
+    lulu: ProcessIdentity = lulu1
+) {
+    let list = WindowList(
+        lulu: lulu, windows: windows, complete: complete,
+        alertOnScreen: alertOnScreen ?? !windows.isEmpty, listedAt: d.ticks)
+    d.send(.windowsListed(.success(list)))
+    d.moveClock(seconds: 6)
+    d.send(.windowsListed(.success(list)))
+}
+
+private let tableEvents: [TableEvent] = [
+    tableEvent("tick", .nothing) { d, _ in
+        d.moveClock(seconds: 1)
+        d.send(.tick)
+    },
+    tableEvent("screen locked", .nothing) { d, _ in d.send(.session(.locked)) },
+    tableEvent("locked and unlocked", .nothing) { d, _ in
+        d.send(.session(.locked))
+        d.send(.session(.usable))
+    },
+    tableEvent("switched off", .nothing) { d, _ in d.send(.switchChanged(on: false)) },
+    tableEvent("switched on", .reopens) { d, _ in
+        d.send(.switchChanged(on: false))
+        d.send(.switchChanged(on: true))
+    },
+    tableEvent("stopped", .nothing) { d, _ in d.send(.stopChanged(reason: "invented")) },
+    tableEvent("stop cleared", .nothing) { d, _ in
+        d.send(.stopChanged(reason: "invented"))
+        d.send(.stopChanged(reason: nil))
+    },
+    tableEvent("new policy", .reopens) { d, _ in
+        d.send(.policyChanged(PolicyStatus(fingerprint: "pol2")))
+    },
+    tableEvent("policy stops loading", .nothing) { d, _ in
+        d.send(.policyChanged(PolicyStatus(fingerprint: "pol1", problem: "broken")))
+    },
+    tableEvent("owner decision", .reopens) { d, _ in d.send(.ownerDecisionsChanged(revision: 7)) },
+    tableEvent("journal loaded", .nothing) { d, _ in d.send(.journalLoaded(JournalState())) },
+    tableEvent("journal damaged", .nothing) { d, _ in d.send(.journalDamaged("invented")) },
+    tableEvent("journal recovered", .nothing) { d, _ in d.send(.journalRecovered(JournalState())) },
+    tableEvent("storage failed", .nothing) { d, _ in d.send(.storageFailed("invented")) },
+    tableEvent("watch checked", .nothing) { d, _ in
+        d.send(.watchChecked(operation: "nobody", .ruleAppeared("rule-9")))
+    },
+    tableEvent("list failed", .nothing) { d, _ in
+        d.send(.windowsListed(.failure(.unreadable("invented"))))
+    },
+    tableEvent("permission missing", .nothing) { d, _ in
+        d.send(.windowsListed(.failure(.noPermission)))
+    },
+    tableEvent("window list unchanged", .nothing) { d, _ in sendList(&d, windows: d.windows) },
+    tableEvent("window missing for 6 s", .goes) { d, _ in sendList(&d, windows: []) },
+    tableEvent("window missing from a partial list", .nothing) { d, _ in
+        sendList(&d, windows: [], complete: false)
+    },
+    tableEvent("empty list, alert still on screen", .nothing) { d, _ in
+        sendList(&d, windows: [], alertOnScreen: true)
+    },
+    tableEvent("LuLu restarted", .goes) { d, _ in sendList(&d, windows: [], lulu: lulu2) },
+    tableEvent("read: the same alert", .nothing) { d, w in
+        let snapshot = d.snapshots[w]!
+        d.send(.windowRead(w, .reading(.full(snapshot))))
+    },
+    tableEvent("read: another alert", .replaced) { d, w in
+        d.send(.windowRead(w, .reading(.full(makeSnapshot(w, stamp: "11:11:11")))))
+    },
+    tableEvent("read: details closed", .nothing) { d, w in
+        let snapshot = d.snapshots[w]!
+        d.send(
+            .windowRead(
+                w, .reading(.collapsed(w, name: snapshot.name, endpoint: snapshot.endpoint.shown))))
+    },
+    tableEvent("read: closed, another name", .replaced) { d, w in
+        d.send(.windowRead(w, .reading(.collapsed(w, name: "other", endpoint: "other.example"))))
+    },
+    tableEvent("read: unreadable", .nothing) { d, w in
+        d.send(.windowRead(w, .reading(.unreadable(w, "invented"))))
+    },
+    tableEvent("read: invalid while listed", .nothing) { d, w in d.send(.windowRead(w, .invalid)) },
+    tableEvent("stale detailsOpened", .nothing, stale: true, sendStale { .detailsOpened($0, .menuStuck) }),
+    tableEvent(
+        "stale processChecked", .nothing, stale: true, sendStale { .processChecked($0, exited: true) }),
+    tableEvent(
+        "stale verified", .nothing, stale: true,
+        sendStale { .verified($0, .unverified("invented", process: nil)) }),
+    tableEvent(
+        "stale decided", .nothing, stale: true,
+        sendStale { .decided($0, .decided(Decision(verdict: .allow, source: .policy, reason: "late"))) }),
+    tableEvent("stale namesResolved", .nothing, stale: true, sendStale { .namesResolved($0, .bare) }),
+    tableEvent("stale judged", .nothing, stale: true, sendStale { .judged($0, [.failed("late")]) }),
+    tableEvent(
+        "stale pressFinished", .nothing, stale: true,
+        sendStale {
+            .pressFinished(PressReport(ticket: $0, result: .confirmed(savedRuleID: "late")))
+        }),
+]
+
+@Suite struct AlertBookTableTests {
+    @Test("F46: each outcome with each event makes only the stated transition", arguments: tableEvents)
+    fileprivate func table(_ event: TableEvent) {
+        for outcome in Outcome.allCases {
+            var (d, w) = tableDriver(outcome)
+            let before = d.book.alerts.map(\.standing)
+            #expect(before == (outcome.standing.map { [$0] } ?? []), "setting up \(outcome)")
+            let start = d.allEffects.count
+            event.send(&d, w)
+            let effects = Array(d.allEffects[start...])
+
+            var expected = before
+            var records = 0
+            switch event.change {
+            case .nothing: break
+            case .reopens:
+                switch outcome {
+                case .leftDecided, .leftSwitchedOff, .leftOwnerRule: expected = [.open]
+                // Taken up again and left again at once: still no address to decide about.
+                case .leftNoEndpoint: records = 1
+                default: break
+                }
+            case .goes:
+                // While its press is out the entry waits for the report.
+                if outcome != .pressing {
+                    expected = []
+                    records = outcome == .open ? 1 : 0
+                }
+            case .replaced:
+                switch outcome {
+                case .gone: break
+                case .pressing: expected = [.open, .open]
+                default:
+                    expected = [.open]
+                    records = outcome == .open ? 1 : 0
+                }
+            }
+            #expect(d.book.alerts.map(\.standing) == expected, "\(outcome) after \(event.testDescription)")
+            #expect(effects.recordList.count == records, "\(outcome) after \(event.testDescription)")
+            #expect(effects.pressOrders.isEmpty, "\(outcome) after \(event.testDescription)")
+            if event.stale {
+                #expect(effects.isEmpty, "\(outcome): \(event.testDescription) changed \(effects)")
+            }
+        }
+    }
+
+    @Test(
+        "F46: each report of the press that is out ends in the stated outcome",
+        arguments: [
+            (PressResult.confirmed(savedRuleID: "rule-1"), AlertStanding.pressed),
+            (.closed, .pressed),
+            (
+                .closeUnproven(
+                    Watch(
+                        operation: "op", path: "/opt/invented/tool", ruleIDsBefore: [], until: .distantFuture)
+                ),
+                .pressed
+            ),
+            (.unconfirmed("invented"), .pressed),
+            (.conflict("invented"), .pressed),
+            (.menuStuck, .open),
+            (.notPressed(.held(.pointerMoved)), .open),
+            (.notPressed(.busy), .open),
+            (.notPressed(.windowGone), .open),
+            (.notPressed(.changed("invented")), .open),
+            (.notPressed(.unavailable("invented")), .open),
+            (.notPressed(.refused("invented")), .open),
+            (.notPressed(.ownerRule("invented")), .left(.ownerRule("invented"))),
+        ])
+    func pressReports(result: PressResult, standing: AlertStanding) {
+        var (d, w) = tableDriver(.pressing)
+        d.reportPress(d.manualPresses.removeFirst(), result)
+        #expect(d.standing(w) == standing)
+    }
+
+    @Test("C14.9 F47: an owner decision reopens a left alert, but not one of a changed process")
+    func ownerDecisionReopensLeft() {
+        var (d, w) = tableDriver(.leftDecided)
+        d.send(.ownerDecisionsChanged(revision: 1))
+        d.pump()
+        #expect(d.presses.count == 1, "taken up again, decided anew and pressed")
+        #expect(d.standing(w) == .open)
+
+        var (same, sameWindow) = tableDriver(.leftDecided)
+        same.send(.ownerDecisionsChanged(revision: 1))
+        same.decideScript = [.decided(Decision(verdict: .leave, source: .judge, reason: "unsure"))]
+        same.pump()
+        same.send(.ownerDecisionsChanged(revision: 1))
+        same.pump()
+        #expect(same.standing(sameWindow) == .left(.decided("unsure")), "the same revision changes nothing")
+
+        var (changed, changedWindow) = tableDriver(.leftProcessChanged)
+        changed.send(.ownerDecisionsChanged(revision: 1))
+        changed.pump()
+        #expect(changed.standing(changedWindow) == .left(.processChanged))
+        #expect(changed.presses.isEmpty)
+    }
+
+    @Test("P14: a conflict stops and notifies exactly once, and nothing else is pressed")
+    func conflictStopsOnce() {
+        var d = Driver()
+        d.autoPress = .conflict("LuLu saved host *")
+        d.start()
+        for number: UInt64 in 1...2 {
+            let w = token(number)
+            d.addWindow(w, snapshot: makeSnapshot(w, stamp: "10:00:0\(number)"))
+        }
+        for _ in 0..<60 { d.tick(seconds: 1) }
+        #expect(d.presses.count == 1)
+        #expect(d.allEffects.count { if case .stop = $0 { true } else { false } } == 1)
+        #expect(d.allEffects.count { if case .notify(.stopped) = $0 { true } else { false } } == 1)
+    }
+
+    @Test("L01: after thousands of alerts the book holds only the never-press-twice ids")
+    func boundedOverThousands() {
+        var d = Driver()
+        d.autoPress = .confirmed(savedRuleID: "rule")
+        d.removeWindowOnPress = true
+        d.start()
+        var next: UInt64 = 1
+        var most = 0
+        while next <= 3000 || !d.windows.isEmpty {
+            while next <= 3000, d.windows.count < 8 {
+                let w = token(next)
+                d.addWindow(w, snapshot: makeSnapshot(w, stamp: "t\(next)"))
+                next += 1
+            }
+            d.tick(seconds: 1)
+            most = max(most, d.book.entries.count)
+            d.allEffects = []
+            d.snapshots = d.snapshots.filter { d.windows.contains($0.key) }
+        }
+        for _ in 0..<10 { d.tick(seconds: 1) }
+        // Eight new ones a tick, each kept until its window has been missing for 5 s.
+        #expect(most <= 64)
+        #expect(d.book.entries.isEmpty && d.book.asked.isEmpty && d.book.judgeCalls.isEmpty)
+        #expect(d.book.watching.isEmpty && d.book.held.isEmpty && d.book.readQueue.isEmpty)
+        #expect(d.book.shown.count <= 1)
+        #expect(d.book.pressedIDs.count == 3000)
+        d.currentLulu = lulu2
+        d.tick(seconds: 1)
+        #expect(d.book.pressedIDs.isEmpty, "a new LuLu process has no earlier window")
+    }
 }

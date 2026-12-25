@@ -1,5 +1,6 @@
 import CoralCore
 import CoralTestSupport
+import Dispatch
 import Foundation
 import SQLite3
 import Testing
@@ -67,6 +68,69 @@ private func mode(_ path: String) throws -> Int {
 }
 
 @Suite struct LedgerTests {
+    /// A row as the older version wrote it: none of the keys from `pattern` to `cs_details`, and a
+    /// decision without scores and basis.
+    private static let oldRule = [
+        #""uuid":"OLD-RULE-1""#, #""key":"com.example.tool:Example Signer""#,
+        #""path":"/opt/example/tool""#, #""name":"tool""#, #""signer":{"developer":"Example Signer"}"#,
+        #""host":"old.example.com""#, #""port":"443""#, #""kind":"user""#, #""action":"allow""#,
+        #""disabled":false"#, #""temporary":false"#, #""created":1000"#,
+    ]
+
+    private func insertOldRow(_ scratch: Scratch, rule: [String], applied: Int) throws {
+        _ = try scratch.open()
+        try scratch.raw(
+            """
+            INSERT INTO entries (identity_key, identity_path, identity_signer, identity_host,
+              identity_port, rule_json, decision_json, decided, last_tried, verdict, source, applied)
+            VALUES ('com.example.tool:Example Signer', '/opt/example/tool',
+              '{"developer":"Example Signer"}', 'old.example.com', '443',
+              '{\(rule.joined(separator: ","))}', '{"verdict":"allow","source":"judge","reason":"r"}',
+              1000, 1000, 'allow', 'judge', \(applied))
+            """)
+    }
+
+    @Test("A row of the older version reads: absent optional keys, exact match")
+    func oldRow() throws {
+        let scratch = try Scratch()
+        try insertOldRow(scratch, rule: Self.oldRule, applied: 0)
+
+        let entry = try #require(try scratch.open().entries(verdict: nil, limit: 10).first)
+
+        #expect(entry.rule.matchType == .exact)
+        #expect(entry.rule.scope == nil && entry.rule.pid == nil && entry.rule.expiration == nil)
+        #expect(entry.rule.endpointHost == nil)
+        #expect(entry.decision.scores == nil && entry.decision.basis == nil)
+    }
+
+    @Test(
+        "A damaged rule still fails",
+        arguments: [
+            #""match_type":"Bogus""#, #""match_type":7"#, #""match_type":{}"#, #""scope":"wide""#,
+        ])
+    func damagedRow(extra: String) throws {
+        let scratch = try Scratch()
+        try insertOldRow(scratch, rule: Self.oldRule + [extra], applied: 0)
+
+        #expect(throws: (any Error).self) { try scratch.open().entries(verdict: nil, limit: 10) }
+    }
+
+    @Test("A rule the older version saved and applied is Coral's own, not the owner's decision")
+    func oldSavedRuleIsNotAnOwnerChoice() throws {
+        let scratch = try Scratch()
+        try insertOldRow(scratch, rule: Self.oldRule, applied: 1)
+        let saved = LuLuRule(
+            uuid: "OLD-RULE-1", key: "com.example.tool:Example Signer", path: "/opt/example/tool",
+            name: "tool", signer: .developer("Example Signer"), host: "old.example.com", port: "443",
+            action: .allow, kind: 3, created: 1000)
+        #expect(RulesArchive.ownerChoices([saved], savedByCoral: []).count == 1)
+
+        let ours = Set(
+            try scratch.open().entries(verdict: nil, limit: Int.max).filter(\.applied).map(\.rule.uuid))
+
+        #expect(RulesArchive.ownerChoices([saved], savedByCoral: ours).isEmpty)
+    }
+
     @Test("C11.1 C11.2: host spelling is one entry, another port a new one")
     func identity() throws {
         let scratch = try Scratch()
@@ -488,6 +552,40 @@ private func mode(_ path: String) throws -> Int {
         #expect(after?.ownerChoices.count == (command == .off ? 0 : 1))
     }
 
+    @Test("S4: listen off waits out a press held past the old 5 s timeout, then completes")
+    func listenOffWaitsOutLongPress() throws {
+        let scratch = try Scratch()
+        let listener = try scratch.open()
+        try listener.setOn(true)
+        nonisolated(unsafe) let terminal = try scratch.open()
+        let finished = DispatchSemaphore(value: 0)
+        let started = DispatchSemaphore(value: 0)
+
+        let held = try listener.withPressLock { locked in
+            Thread.detachNewThread {
+                started.signal()
+                do {
+                    try terminal.setOn(false)
+                } catch {
+                    Issue.record(error)
+                }
+                finished.signal()
+            }
+            #expect(started.wait(timeout: .now() + 2) == .success)
+            // Past the old 5 s busy timeout the command must still be waiting, not
+            // failed: a press can hold the transaction this long when LuLu's check
+            // misses its cache inside it, and P29 says the command waits it out.
+            #expect(finished.wait(timeout: .now() + 5.5) == .timedOut)
+            let stillOn = try listener.isOn()
+            #expect(stillOn)
+            return locked
+        }
+
+        #expect(held?.isOn == true)
+        #expect(finished.wait(timeout: .now() + 5) == .success)
+        #expect(try listener.isOn() == false)
+    }
+
     @Test("A writing command makes the press try later, without waiting")
     func busy() throws {
         let scratch = try Scratch()
@@ -518,5 +616,99 @@ private func mode(_ path: String) throws -> Int {
         #expect(throws: Failed.self) { try ledger.withPressLock { _ in throw Failed() } }
         try scratch.open().setOn(true)
         #expect(try ledger.isOn())
+    }
+}
+
+@Suite struct LedgerWaitTests {
+    @Test("S-e: a switch write held off by a press says once that it waits, then happens")
+    func saysItWaits() throws {
+        let scratch = try Scratch()
+        let press = try scratch.open()
+        try press.setOn(true)
+        let waiting = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        let file = scratch.file
+        let notices = Locked(0)
+        let outcome = try press.withPressLock { _ in
+            Thread.detachNewThread {
+                defer { finished.signal() }
+                guard let command = try? Ledger(file) else { return }
+                command.onWait = {
+                    notices.update { $0 += 1 }
+                    waiting.signal()
+                }
+                try? command.setOn(false)
+            }
+            return waiting.wait(timeout: .now() + 20)
+        }
+        #expect(outcome == .success)
+        #expect(finished.wait(timeout: .now() + 20) == .success)
+        #expect(notices.value == 1)
+        #expect(try press.isOn() == false)
+    }
+}
+
+@Suite struct CoralRuleIDTests {
+    @Test("Coral's own rules: applied by entry or history, never owner-decided or never applied")
+    func oldRows() throws {
+        let scratch = try Scratch()
+        let ledger = try scratch.open()
+        func row(_ name: String, source: String, applied: Int, history: [Int]) throws {
+            try scratch.raw(
+                """
+                INSERT INTO entries (identity_key, identity_path, identity_signer, identity_host,
+                  identity_port, rule_json, decision_json, decided, last_tried, verdict, source, applied)
+                VALUES ('\(name)', '/opt/invented/\(name)', '{}', 'example.com', '443',
+                  '{"uuid":"\(name)"}', '{}', 1, 1, 'allow', '\(source)', \(applied))
+                """)
+            for flag in history {
+                try scratch.raw(
+                    """
+                    INSERT INTO history (entry_id, decided, verdict, source, reason, scores_json, applied)
+                    SELECT max(id), 1, 'allow', '\(source)', 'invented', 'null', \(flag) FROM entries
+                    """)
+            }
+        }
+        try row("only-history", source: "judge", applied: 0, history: [1, 0])
+        try row("only-entry", source: "policy", applied: 1, history: [])
+        try row("never", source: "judge", applied: 0, history: [0])
+        try row("owners", source: "owner", applied: 1, history: [1])
+        #expect(try ledger.coralRuleIDs() == ["only-history", "only-entry"])
+    }
+
+    @Test("an earlier rule id of a connection stays Coral's after a newer press and a reopen")
+    func earlierRuleStays() throws {
+        let scratch = try Scratch()
+        let ledger = try scratch.open()
+        let decision = Decision(verdict: .allow, source: .judge, reason: "invented")
+        let unsaved = LuLuRule(
+            uuid: "", key: "/opt/invented/tool", path: "/opt/invented/tool", name: "tool",
+            signer: .unsigned, host: "example.com", port: "443", action: .allow)
+        for id in ["first", "second"] {
+            let entry = try ledger.record(unsaved, decision, at: Date(timeIntervalSince1970: 1))
+            try ledger.markApplied(entry, savedRuleID: id)
+        }
+        #expect(try scratch.open().coralRuleIDs() == ["first", "second"])
+    }
+
+    @Test("the older version opens a ledger with Coral's rule table: same version, same three tables")
+    func olderVersionStillOpens() throws {
+        let scratch = try Scratch()
+        try scratch.open().addCoralRule("kept", entry: nil, at: Date(timeIntervalSince1970: 1))
+        // What the older version does on open: it refuses a higher version and runs its own schema.
+        #expect(try scratch.raw("PRAGMA user_version") == [["1"]])
+        let old = Ledger.schema.split(separator: "CREATE INDEX IF NOT EXISTS entries_lookup_idx")[0]
+        for statement in old.split(separator: ";") where statement.contains("CREATE") {
+            try scratch.raw(String(statement))
+        }
+        #expect(try scratch.open().coralRuleIDs() == ["kept"])
+    }
+
+    @Test("a ledger made without the rule table gets it on the next open")
+    func ledgerWithoutTheTable() throws {
+        let scratch = try Scratch()
+        _ = try scratch.open()
+        try scratch.raw("DROP TABLE coral_rules")
+        #expect(try scratch.open().coralRuleIDs().isEmpty)
     }
 }

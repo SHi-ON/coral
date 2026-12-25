@@ -34,7 +34,7 @@ import Testing
         driver.faults.release(.read)
         #expect(await read.value == .reading(.collapsed(window, name: "tool", endpoint: "example.com")))
         driver.faults.set(.fail("gone wrong"), on: .press, times: 1)
-        #expect(driver.press(.block, in: window) == .performed(error: "gone wrong"))
+        #expect(driver.press(.block, in: window, unless: { nil }) == .performed(error: "gone wrong"))
         #expect(driver.read(window) == .invalid)
     }
 
