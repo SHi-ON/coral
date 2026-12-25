@@ -3,9 +3,23 @@ import Darwin
 import Foundation
 import Synchronization
 
-/// The one listener lock: an exclusive flock on `listen.lock`, held for life. A second
-/// listener waits for it. If the file cannot be opened there is no lock and the caller exits.
+/// An exclusive flock on a file. The one listener holds `listen.lock` for life: a second listener
+/// waits for it, and if the file cannot be opened there is no lock and the caller exits. The press
+/// lock is held only while one press changes windows.
 public final class ListenLock: @unchecked Sendable {
+    /// One per user and not per data folder, in the user's temporary folder: two installations that
+    /// are both switched on must never press at the same time.
+    public static var userPressLock: URL {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
+        var folder = FileManager.default.temporaryDirectory
+        if length > 1 {
+            let bytes = buffer[..<(length - 1)].map { UInt8(bitPattern: $0) }
+            folder = URL(filePath: String(decoding: bytes, as: UTF8.self), directoryHint: .isDirectory)
+        }
+        return folder.appending(path: "com.shi-on.coral.press.lock")
+    }
+
     private let fdBox = Mutex<Int32>(-1)
     public let url: URL
 
@@ -73,20 +87,26 @@ public enum OwnSignature {
     }
 }
 
-/// One actor owns the book, the window driver, every press call and the journal. It ticks
+/// One actor on its own serial queue owns the book, the window driver, every press and the journal, so
+/// that calls which block (accessibility, SQLite, files) never sit on Swift's shared threads. It ticks
 /// every 500 ms while awake, right after unlocking and after each confirmation, polls the
 /// switch, stop file, policy and owner revision, and carries out the book's effects in
 /// order. Program checks, name lookups and judge calls run off this actor; every result
 /// returns with its ticket and stale results are dropped by the book (or here, once ended).
 public actor Listener {
+    public static let queueLabel = "com.shi-on.coral.listener"
+    private let queue = DispatchSerialQueue(label: Listener.queueLabel)
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
     public static let tickInterval: Duration = .milliseconds(500)
     public static let statusHeartbeat: Duration = .seconds(30)
+    /// No healthy press is out this long: the program check and the confirmation take 10 s each at most.
+    public static let pressLimit: Duration = .seconds(60)
     public static let signatureRefusedReason =
         "Coral's own signature is ad hoc or unsigned; acting is refused"
 
     private let home: String
     private let statusURL: URL
-    private let deps: SharedDeps
     private let verifier: any ProgramVerifier
     private let rulesSource: any RulesSource
     private let resolver: any NameResolver
@@ -101,6 +121,7 @@ public actor Listener {
     private let makeJudge: @Sendable (JudgeSettings) -> (any Judge, @Sendable () async -> Void)
     private let actingAllowed: Bool
 
+    /// Holds the window driver, ledger and journal too.
     private let press: Press
     private var policyStore: PolicyStore
     private var judge: any Judge
@@ -108,15 +129,13 @@ public actor Listener {
     private var judgeSettingsKey: (String, String, Int)
 
     private var book = AlertBook()
-    private var pendingEffects: [Effect] = []
-    private var draining = false
     private var loopTask: Task<Void, Never>?
+    /// Set while a press is out. The listener goes on while the press waits (for the program check or
+    /// for LuLu's rules), but the journal is not worked off again before the press has its result.
     private var pressTask: Task<Void, Never>?
-    /// True while Press runs. The driver, ledger and journal are not thread-safe and Press
-    /// uses them on its own executor, so while a press is in flight this actor touches none
-    /// of them: deliveries queue and flush after the press report.
-    private var pressInFlight = false
-    private var queuedEvents: [Event] = []
+    private var pressStarted: Instant?
+    /// Window reads asked for and not yet made. Tests wait for none before they move their clock.
+    private(set) var readsOut = 0
     private var ended = false
     private var terminating = false
 
@@ -124,12 +143,17 @@ public actor Listener {
     private var lockedSinceWall: Date?
     private var lastSwitch: Bool?
     private var lastStop: String?
+    /// The journal could not be read. Looked at again until the owner has removed it.
+    private var journalDamaged = false
+    /// It never could be read in this run, so the book has nothing from it.
+    private var journalNeverRead = false
+    /// A stop whose file could not be written: tried again until it is, so `listen on` can clear it.
+    private var unstoredStop: (reason: String, switchedOn: Int)?
     private var lastPolicyStatus: PolicyStatus?
     private var lastRevision: Int64?
     private var signatureRefused = false
 
     private var everListed = false
-    private var savedRuleIDs: Set<String>?
     private var knownRuleIDs: Set<String>?
 
     /// Per-alert starts and measured stages, for the decision log timings.
@@ -156,7 +180,7 @@ public actor Listener {
     public init(
         home: String,
         statusURL: URL,
-        windows: any WindowDriver,
+        windows: sending any WindowDriver,
         verifier: any ProgramVerifier,
         rules: any RulesSource,
         judge: any Judge,
@@ -164,8 +188,8 @@ public actor Listener {
         judgeSettingsKey: (String, String, Int),
         makeJudge: @escaping @Sendable (JudgeSettings) -> (any Judge, @Sendable () async -> Void),
         resolver: any NameResolver,
-        ledger: any LedgerStore,
-        journal: any Journal,
+        ledger: sending any LedgerStore,
+        journal: sending any Journal,
         notifier: any Notifier,
         session: any SessionState,
         clock: any MonotonicClock,
@@ -175,17 +199,16 @@ public actor Listener {
         policyData: @escaping @Sendable () throws -> Data?,
         policyStore: PolicyStore,
         actingAllowed: Bool,
+        pressLock: URL,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         pid: Int32 = ProcessInfo.processInfo.processIdentifier
     ) {
-        let deps = SharedDeps(windows: windows, ledger: ledger, journal: journal)
-        let press = Press(
-            windows: deps.windows, verifier: verifier, rules: rules, ledger: deps.ledger,
-            journal: deps.journal, session: session, clock: clock, wall: wall,
-            policyData: policyData, policyHome: home, pid: pid)
+        self.press = Press(
+            windows: windows, verifier: verifier, rules: rules, ledger: ledger,
+            journal: journal, session: session, clock: clock, wall: wall,
+            policyData: policyData, policyHome: home, lockFile: pressLock, pid: pid)
         self.home = home
         self.statusURL = statusURL
-        self.deps = deps
         self.verifier = verifier
         self.rulesSource = rules
         self.resolver = resolver
@@ -203,7 +226,6 @@ public actor Listener {
         self.judgeSettingsKey = judgeSettingsKey
         self.policyStore = policyStore
         self.actingAllowed = actingAllowed
-        self.press = press
         self.checkCounts = {
             guard let system = verifier as? SystemProgramVerifier else { return (0, 0) }
             return (system.busyThreads, system.abandonedThreads)
@@ -218,7 +240,7 @@ public actor Listener {
         let wall = SystemWallClock()
         var store = PolicyStore(home: home)
         do {
-            if let data = try PrivateFile.read(paths.policy) {
+            if let data = try PrivateFile.readPolicy(paths.policy) {
                 store.load(data)
             } else {
                 store.fail("the policy file is missing")
@@ -245,20 +267,20 @@ public actor Listener {
             notifier: notifier, session: SystemSessionState(), clock: clock, wall: wall,
             decisionLog: DecisionLog(url: paths.decisionLog),
             diagnostics: RotatingFile(url: paths.log),
-            policyData: { try PrivateFile.read(paths.policy) }, policyStore: store,
-            actingAllowed: OwnSignature.actingAllowed())
+            policyData: { try PrivateFile.readPolicy(paths.policy) }, policyStore: store,
+            actingAllowed: OwnSignature.actingAllowed(), pressLock: ListenLock.userPressLock)
     }
 
     /// The session watcher reports usable/locked changes here at once.
     public func attachWatcher(_ watcher: SessionWatcher) { self.watcher = watcher }
 
     /// Lock changes reported by the watcher (and by polling) land here.
-    public func sessionChanged(_ status: SessionStatus) async {
+    public func sessionChanged(_ status: SessionStatus) {
         if status == .locked, lockedSinceWall == nil { lockedSinceWall = wall.now }
         if status == .usable { lockedSinceWall = nil }
         guard status != lastSession else { return }
         lastSession = status
-        await deliver(.session(status))
+        deliver(.session(status))
     }
 
     // MARK: - Run
@@ -296,11 +318,14 @@ public actor Listener {
             } catch {
                 break
             }
-            if !pressInFlight {
-                await pollExternal()
-                await deliver(.tick)
-                // Progress counts delivered ticks only: a press wedged in a synchronous
-                // call must starve this counter so the watchdog's 90 s exit can fire.
+            await pollExternal()
+            deliver(.tick)
+            // Once a tick, not after every event: each change is a flushed write.
+            writeStatus()
+            // Progress counts delivered ticks: a call that blocks the listener's queue starves the
+            // counter, and so does a press that never ends while ticks go on. Either way the watchdog's
+            // 90 s exit fires.
+            if pressStarted.map({ $0.duration(to: clock.now) < Self.pressLimit }) ?? true {
                 progressBox.withLock { $0 += 1 }
             }
             let now = clock.now
@@ -311,26 +336,28 @@ public actor Listener {
 
     private func start() async {
         watcher?.start()
-        let recovery = await press.recover()
+        let recovery = press.recover()
         if !recovery.completed.isEmpty { logRecovered(recovery.completed) }
         if let damaged = recovery.damaged {
-            await deliver(.journalDamaged(damaged))
+            journalDamaged = true
+            journalNeverRead = true
+            deliver(.journalDamaged(damaged))
         } else {
             if let stopReason = recovery.stopReason {
                 lastStop = stopReason
-                await deliver(.stopChanged(reason: stopReason))
+                deliver(.stopChanged(reason: stopReason))
             }
-            await deliver(.journalLoaded(recovery.state))
+            deliver(.journalLoaded(recovery.state))
             if let failure = recovery.failure {
-                await deliver(.storageFailed(failure))
+                deliver(.storageFailed(failure))
             }
         }
         if !actingAllowed {
             signatureRefused = true
-            try? await press.recordStop(reason: Self.signatureRefusedReason)
+            try? press.recordStop(reason: Self.signatureRefusedReason)
             writeDiag("acting refused: \(Self.signatureRefusedReason)")
             lastStop = Self.signatureRefusedReason
-            await deliver(.stopChanged(reason: Self.signatureRefusedReason))
+            deliver(.stopChanged(reason: Self.signatureRefusedReason))
             spawnNotify(.stopped(Self.signatureRefusedReason))
         }
         if let rules = try? rulesSource.rules() {
@@ -342,46 +369,115 @@ public actor Listener {
 
     /// Session, switch, stop file, policy and owner revision, delivered when they change.
     private func pollExternal(initial: Bool = false) async {
-        guard !pressInFlight else { return }
-        await sessionChanged(session.status())
-        if pressInFlight { return }
-        let on = (try? deps.ledger.isOn()) ?? false
+        sessionChanged(session.status())
+        let on = (try? press.ledger.isOn()) ?? false
         if initial || on != lastSwitch {
             lastSwitch = on
-            await deliver(.switchChanged(on: on))
+            deliver(.switchChanged(on: on))
         }
-        // That delivery may have spawned a press (its drain runs the book's effects);
-        // the journal belongs to the press until it finishes.
-        if pressInFlight { return }
+        if let problem = press.journalProblem() {
+            if !journalDamaged {
+                journalDamaged = true
+                deliver(.journalDamaged(problem))
+            }
+        } else if journalDamaged, pressTask == nil {
+            reworkJournal(stopCleared: false)
+        }
+        if let unstored = unstoredStop { storeStop(unstored) }
         if signatureRefused {
             if lastStop != Self.signatureRefusedReason {
                 lastStop = Self.signatureRefusedReason
-                await deliver(.stopChanged(reason: Self.signatureRefusedReason))
+                deliver(.stopChanged(reason: Self.signatureRefusedReason))
             }
         } else {
             var fileReason: String?
             var readable = true
             do {
-                fileReason = try deps.journal.stopRecord()?.reason
+                fileReason = try press.journal.stopRecord()?.reason
             } catch {
                 readable = false
             }
-            if readable {
-                if initial || fileReason != lastStop {
+            if readable, unstoredStop == nil {
+                if fileReason == nil, lastStop != nil, !initial {
+                    // A press that is out gets its result first.
+                    if pressTask == nil { reworkJournal(stopCleared: true) }
+                } else if initial || fileReason != lastStop {
                     lastStop = fileReason
-                    await deliver(.stopChanged(reason: fileReason))
+                    deliver(.stopChanged(reason: fileReason))
                 }
             } else if initial, lastStop == nil {
                 lastStop = "the stop file is unreadable"
-                await deliver(.stopChanged(reason: lastStop))
+                deliver(.stopChanged(reason: lastStop))
             }
         }
-        if pressInFlight { return }
         await reloadPolicy(initial: initial)
-        if pressInFlight { return }
-        if let revision = try? deps.ledger.revision(), initial || revision != lastRevision {
+        if let revision = try? press.ledger.revision(), initial || revision != lastRevision {
             lastRevision = revision
-            await deliver(.ownerDecisionsChanged(revision: revision))
+            deliver(.ownerDecisionsChanged(revision: revision))
+        }
+    }
+
+    private func timesSwitchedOn() -> Int { (try? press.ledger.timesSwitchedOn()) ?? 0 }
+
+    /// A stop that is in force but not on file. `switchedOn` is from before the first try to store it.
+    private func keepUnstored(_ reason: String, switchedOn: Int) {
+        unstoredStop = (reason, switchedOn)
+        lastStop = reason
+    }
+
+    /// Tries again to store a stop, unless the owner has said `listen on` since it arose: then it is
+    /// cleared like a stored one, which the missing file shows.
+    private func storeStop(_ unstored: (reason: String, switchedOn: Int)) {
+        if timesSwitchedOn() <= unstored.switchedOn {
+            do {
+                try press.recordStop(reason: unstored.reason)
+            } catch {
+                return
+            }
+            // A `listen on` while it was written has removed nothing yet.
+            if timesSwitchedOn() > unstored.switchedOn { try? press.journal.removeStop() }
+        }
+        unstoredStop = nil
+        lastStop = unstored.reason
+    }
+
+    /// The owner cleared a stop, or removed a damaged journal. The journal is worked off again before
+    /// anything can be pressed, so no intent outlives the failure that caused the stop, and an unproven
+    /// press stops Coral again.
+    private func reworkJournal(stopCleared: Bool) {
+        let recovery = press.recover()
+        if !recovery.completed.isEmpty { logRecovered(recovery.completed) }
+        if let damaged = recovery.damaged {
+            journalDamaged = true
+            deliver(.journalDamaged(damaged))
+            if stopCleared {
+                lastStop = nil
+                deliver(.stopChanged(reason: nil))
+            }
+        } else {
+            // A book that never had a readable journal takes it as at start. A stop that recovery brings
+            // goes first.
+            let taken: Event =
+                journalNeverRead ? .journalLoaded(recovery.state) : .journalRecovered(recovery.state)
+            journalDamaged = false
+            journalNeverRead = false
+            let reason = recovery.stopReason ?? recovery.failure.map { "could not store: \($0)" }
+            if let reason, recovery.stopReason == nil {
+                let switchedOn = timesSwitchedOn()
+                do {
+                    try press.recordStop(reason: reason)
+                } catch {
+                    keepUnstored(reason, switchedOn: switchedOn)
+                }
+            }
+            if reason == nil { deliver(taken) }
+            // A stop that is still on file stays unless recovery brings its own.
+            if stopCleared || reason != nil {
+                lastStop = reason
+                deliver(.stopChanged(reason: reason))
+                if let reason { spawnNotify(.stopped(reason)) }
+            }
+            if reason != nil { deliver(taken) }
         }
     }
 
@@ -406,46 +502,25 @@ public actor Listener {
         let status = policyStore.status
         if initial || status != lastPolicyStatus {
             lastPolicyStatus = status
-            await deliver(.policyChanged(status))
+            deliver(.policyChanged(status))
         }
     }
 
     // MARK: - Events and effects
 
-    private func deliver(_ event: Event) async {
+    /// Hands the event to the book and carries out what it asks for, in order, without a suspension.
+    private func deliver(_ event: Event) {
         guard !ended else { return }
-        if pressInFlight {
-            queuedEvents.append(event)
-            return
-        }
-        await deliverNow(event)
-    }
-
-    private func deliverNow(_ event: Event) async {
-        pendingEffects.append(contentsOf: book.handle(event, now: clock.now))
-        await drainEffects()
-        if !ended { writeStatus() }
-    }
-
-    private func flushQueuedEvents() async {
-        if !pendingEffects.isEmpty { await drainEffects() }
-        while !queuedEvents.isEmpty, !pressInFlight, !ended {
-            let event = queuedEvents.removeFirst()
-            await deliverNow(event)
-        }
-    }
-
-    private func drainEffects() async {
-        guard !draining else { return }
-        draining = true
+        var effects = book.handle(event, now: clock.now)
         var failure: String?
-        while !pendingEffects.isEmpty {
-            if pressInFlight { break }
-            let effect = pendingEffects.removeFirst()
+        var next = 0
+        while next < effects.count {
+            let effect = effects[next]
+            next += 1
             if failure != nil, case .retireIntent = effect { continue }
             do {
-                if let answer = try await execute(effect) {
-                    pendingEffects.append(contentsOf: book.handle(answer, now: clock.now))
+                for answer in try execute(effect) {
+                    effects += book.handle(answer, now: clock.now)
                 }
             } catch {
                 switch effect {
@@ -456,16 +531,16 @@ public actor Listener {
                 }
             }
         }
-        draining = false
         if let failure {
-            await deliver(.storageFailed(failure))
+            deliver(.storageFailed(failure))
         }
     }
 
-    private func execute(_ effect: Effect) async throws -> Event? {
+    /// The events that answer the effect at once; the others arrive later.
+    private func execute(_ effect: Effect) throws -> [Event] {
         switch effect {
         case .listWindows:
-            let result = deps.windows.list()
+            let result = press.windows.list()
             switch result {
             case .success:
                 everListed = true
@@ -474,26 +549,38 @@ public actor Listener {
             case .failure:
                 break
             }
-            return .windowsListed(result)
+            return [.windowsListed(result)]
         case .readWindow(let token):
-            return .windowRead(token, deps.windows.read(token))
+            spawnRead(token)
         case .openDetails(let ticket, let binding):
-            let result = deps.windows.openDetails(binding.window)
-            if result == .done {
-                let reading = deps.windows.read(binding.window)
-                await deliver(.detailsOpened(ticket, result))
-                return .windowRead(binding.window, reading)
+            // Opening changes a window, so it takes the same lock as a press.
+            guard let lock = press.takeLock() else {
+                return [.detailsOpened(ticket, .changed("another Coral is pressing"))]
             }
-            return .detailsOpened(ticket, result)
+            defer { lock.release() }
+            if let why = detailsHindrance() { return [.detailsOpened(ticket, .changed(why))] }
+            let result = press.windows.openDetails(binding.window)
+            if result == .done {
+                let reading = press.windows.read(binding.window)
+                return [.detailsOpened(ticket, result), .windowRead(binding.window, reading)]
+            }
+            return [.detailsOpened(ticket, result)]
         case .checkProcess(let ticket, let pid):
-            return .processChecked(ticket, exited: verifier.hasExited(pid: pid))
+            return [.processChecked(ticket, exited: verifier.hasExited(pid: pid))]
         case .verify(let ticket, let request):
             spawnVerify(ticket, request)
         case .decide(let ticket, let input):
             beginStage(ticket.alert, "decide")
             let answer = decideAnswer(input)
             finishStage(ticket.alert, "decide", into: \.decide)
-            return .decided(ticket, answer)
+            // The policy does not decide it: start the judge while names are still looked up.
+            switch answer {
+            case .needsNames, .needsJudge:
+                let judge = self.judge
+                Task { await judge.prepare() }
+            case .decided, .retry: break
+            }
+            return [.decided(ticket, answer)]
         case .lookUp(let ticket, let query):
             spawnLookup(ticket, query)
         case .judge(let ticket, let queries):
@@ -503,18 +590,27 @@ public actor Listener {
         case .record(let record):
             try writeRecord(record)
         case .stop(let reason):
-            try await press.recordStop(reason: reason)
+            let switchedOn = timesSwitchedOn()
+            do {
+                try press.recordStop(reason: reason)
+                // Seen at once: a `listen on` before the next poll still counts as clearing it.
+                lastStop = reason
+                unstoredStop = nil
+            } catch {
+                keepUnstored(reason, switchedOn: switchedOn)
+                throw error
+            }
         case .retireIntent(let operation):
-            try await press.retireIntent(operation: operation)
+            try press.retireIntent(operation: operation)
         case .forgetPressed(let mark):
-            try await press.forgetPressed(mark)
+            try press.forgetPressed(mark)
         case .addWatch(let watch):
-            try await press.addWatch(watch)
+            try press.addWatch(watch)
         case .checkWatch(let watch):
-            let result = await press.checkWatch(watch)
-            return .watchChecked(operation: watch.operation, result)
+            let result = press.checkWatch(watch)
+            return [.watchChecked(operation: watch.operation, result)]
         case .endWatch(let operation):
-            try await press.endWatch(operation: operation)
+            try press.endWatch(operation: operation)
         case .notify(let notice):
             spawnNotify(notice)
         case .reportLuLuRestart:
@@ -522,10 +618,39 @@ public actor Listener {
         case .note(let alert, let reason):
             writeDiag("note window \(alert.window.number): \(DisplayText.clean(reason))")
         }
+        return []
+    }
+
+    /// Why closed details may not be opened now, looked up anew: what the book knows is up to a tick old.
+    private func detailsHindrance() -> String? {
+        do {
+            guard try press.ledger.isOn() else { return "switched off" }
+        } catch {
+            return "the ledger is unreadable"
+        }
+        guard !signatureRefused, unstoredStop == nil else { return "Coral is stopped" }
+        do {
+            guard try press.journal.stopRecord() == nil else { return "Coral is stopped" }
+        } catch {
+            return "the stop file is unreadable"
+        }
+        guard press.journalProblem() == nil else { return "the press journal is unreadable" }
+        guard session.status() == .usable else { return "the screen is locked" }
         return nil
     }
 
-    // MARK: - Async work off this actor
+    // MARK: - Work that answers later
+
+    /// Each window is read in a turn of its own on the queue, so that a press, an answer or a tick
+    /// that waits comes in between.
+    private func spawnRead(_ token: WindowToken) {
+        readsOut += 1
+        Task {
+            self.readsOut -= 1
+            guard !self.ended else { return }
+            self.deliver(.windowRead(token, self.press.windows.read(token)))
+        }
+    }
 
     private func spawnVerify(_ ticket: Ticket, _ request: VerificationRequest) {
         beginStage(ticket.alert, "verify")
@@ -533,13 +658,13 @@ public actor Listener {
         let verifier = self.verifier
         Task {
             let outcome = await verifier.verify(request)
-            await self.finishVerify(ticket, outcome, started: started)
+            self.finishVerify(ticket, outcome, started: started)
         }
     }
 
-    private func finishVerify(_ ticket: Ticket, _ outcome: VerificationOutcome, started: Instant?) async {
+    private func finishVerify(_ ticket: Ticket, _ outcome: VerificationOutcome, started: Instant?) {
         if let started { setStage(ticket.alert, \.verify, milliseconds: milliseconds(since: started)) }
-        await deliver(.verified(ticket, outcome))
+        deliver(.verified(ticket, outcome))
     }
 
     private func spawnLookup(_ ticket: Ticket, _ query: NameQuery) {
@@ -547,7 +672,7 @@ public actor Listener {
         let clock = self.clock
         Task {
             let result = await Names.resolve(query, with: resolver, clock: clock)
-            await self.deliver(.namesResolved(ticket, result))
+            self.deliver(.namesResolved(ticket, result))
         }
     }
 
@@ -557,39 +682,36 @@ public actor Listener {
         let judge = self.judge
         Task {
             let outcomes = await judge.judge(queries)
-            await self.finishJudge(ticket, outcomes, started: started)
+            self.finishJudge(ticket, outcomes, started: started)
         }
     }
 
-    private func finishJudge(_ ticket: Ticket, _ outcomes: [JudgeOutcome], started: Instant?) async {
+    private func finishJudge(_ ticket: Ticket, _ outcomes: [JudgeOutcome], started: Instant?) {
         if let started {
             let milliseconds = milliseconds(since: started)
             statusState.answered(afterMilliseconds: milliseconds)
             setStage(ticket.alert, \.judge, milliseconds: milliseconds)
         }
-        await deliver(.judged(ticket, outcomes))
+        deliver(.judged(ticket, outcomes))
     }
 
     private func spawnPress(_ order: PressOrder) {
         beginStage(order.ticket.alert, "press")
         let started = stageStarts[order.ticket.alert]?["press"]
-        let press = self.press
-        pressInFlight = true
+        pressStarted = clock.now
         pressTask = Task {
-            let report = await press.press(order)
-            await self.finishPress(report, started: started)
+            let report = await self.press.press(order)
+            self.finishPress(report, started: started)
         }
     }
 
-    private func finishPress(_ report: PressReport, started: Instant?) async {
+    private func finishPress(_ report: PressReport, started: Instant?) {
         if let started {
             setStage(report.ticket.alert, \.press, milliseconds: milliseconds(since: started))
         }
-        pressInFlight = false
         pressTask = nil
-        guard !ended else { return }
-        await deliverNow(.pressFinished(report))
-        await flushQueuedEvents()
+        pressStarted = nil
+        deliver(.pressFinished(report))
     }
 
     private func spawnNotify(_ notice: Notice) {
@@ -612,9 +734,9 @@ public actor Listener {
         do {
             let rules = try rulesSource.rules()
             let choices =
-                try deps.ledger.ownerChoices()
+                try press.ledger.ownerChoices()
                 + RulesArchive.ownerChoices(
-                    rules, savedByCoral: try coralSavedRuleIDs())
+                    rules, savedByCoral: try press.ledger.coralRuleIDs())
             let context = Decide.Context(
                 policy: policy, ownerChoices: choices, saved: savedScores(for: input),
                 nameQuery: nameQuery(for: input, policy: policy, rules: rules),
@@ -628,16 +750,8 @@ public actor Listener {
         }
     }
 
-    private func coralSavedRuleIDs() throws -> Set<String> {
-        if let savedRuleIDs { return savedRuleIDs }
-        let loaded = Set(
-            try deps.ledger.entries(verdict: nil, limit: Int.max).filter(\.applied).map(\.rule.uuid))
-        savedRuleIDs = loaded
-        return loaded
-    }
-
     private func savedScores(for input: DecisionInput) -> Decide.SavedScores? {
-        let entry = try? deps.ledger.entry(for: connectionKey(for: input))
+        let entry = try? press.ledger.entry(for: connectionKey(for: input))
         guard let entry, let scores = entry.decision.scores, let basis = entry.decision.basis
         else { return nil }
         return Decide.SavedScores(
@@ -682,13 +796,10 @@ public actor Listener {
 
     private func writeRecord(_ record: AlertRecord) throws {
         if case .pressed = record.outcome, let ledgerID = record.ledgerID {
-            try deps.ledger.markApplied(ledgerID, savedRuleID: record.savedRuleID)
-            if let saved = record.savedRuleID {
-                if var savedRuleIDs {
-                    savedRuleIDs.insert(saved)
-                    self.savedRuleIDs = savedRuleIDs
-                }
-            }
+            try press.ledger.markApplied(ledgerID, savedRuleID: record.savedRuleID)
+        }
+        if let caused = record.causedRuleID {
+            try press.ledger.addCoralRule(caused, entry: record.ledgerID, at: wall.now)
         }
         try decisionLog.append(
             LogRecord(record, at: wall.now, timings: takeTimings(alert: record.alert)))
@@ -707,6 +818,7 @@ public actor Listener {
             line.host = DisplayText.clean(recovered.endpoint.shown)
             line.ip = recovered.endpoint.address.map { DisplayText.clean($0) }
             line.port = recovered.endpoint.port
+            line.ruleUUID = recovered.causedRuleID
             line.savedRuleUUID = recovered.savedRuleID
             line.ledgerID = recovered.ledgerID
             switch recovered.duration {
@@ -718,10 +830,6 @@ public actor Listener {
                 try decisionLog.append(line)
             } catch {
                 writeDiag("recovered record failed: \(DisplayText.clean("\(error)"))")
-            }
-            if var savedRuleIDs {
-                savedRuleIDs.insert(recovered.savedRuleID)
-                self.savedRuleIDs = savedRuleIDs
             }
         }
     }
@@ -830,23 +938,6 @@ public actor Listener {
 
     private func milliseconds(since started: Instant) -> Int {
         max(0, Int((started.duration(to: clock.now) / .milliseconds(1)).rounded()))
-    }
-}
-
-/// The window driver, ledger and journal, shared with Press. The protocols are not
-/// Sendable, so the same instances cannot both be kept here and sent into Press from the
-/// initializer; they travel in this box instead. One listener owns all three, and while a
-/// press is in flight the listener touches none of them (deliveries queue until it ends),
-/// so the driver's and ledger's unsynchronized state is only ever entered by one side.
-private final class SharedDeps: @unchecked Sendable {
-    let windows: any WindowDriver
-    let ledger: any LedgerStore
-    let journal: any Journal
-
-    init(windows: any WindowDriver, ledger: any LedgerStore, journal: any Journal) {
-        self.windows = windows
-        self.ledger = ledger
-        self.journal = journal
     }
 }
 

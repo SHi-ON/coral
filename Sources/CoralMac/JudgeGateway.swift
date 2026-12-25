@@ -12,6 +12,11 @@ private final class GatewayEntry {
     var generation = -1
     var order = 0
     var deadline = Instant(.zero)
+    /// The limit that `deadline` stands for, named when it passes.
+    var limit = Duration.zero
+    /// When the caller handed it over, and whether it had to wait for a start since.
+    var asked = Instant(.zero)
+    var waitedForStart = false
     var resends = 0
     var callerGone = false
     var continuation: CheckedContinuation<JudgeOutcome, Never>?
@@ -28,6 +33,8 @@ private final class GatewaySession {
     let generation: Int
     let pid: pid_t
     let writer: StandardInputWriter
+    /// Its banner came: requests handed over now count their wait.
+    var ready = false
     var ending = false
 
     init(generation: Int, pid: pid_t, writer: StandardInputWriter) {
@@ -45,6 +52,8 @@ private enum EndCause {
 public actor JudgeGateway: Judge {
     static let maxUnanswered = 4
     static let maxWait: Duration = .seconds(7)
+    /// What an alert waits at most for a start and an answer together.
+    static let maxTotal: Duration = .seconds(10)
     static let idleExit: Duration = .seconds(600)
     static let cleanPath = "/opt/homebrew/bin:/usr/bin:/bin"
     static let stoppedText = "judge gateway stopped"
@@ -53,6 +62,7 @@ public actor JudgeGateway: Judge {
     private let omp: String
     private let model: String
     private let waitLimit: Duration
+    private let totalLimit: Duration
     private let idleLimit: Duration
     private let clock: any MonotonicClock
     private let parentEnvironment: [String: String]
@@ -84,6 +94,7 @@ public actor JudgeGateway: Judge {
         self.omp = omp
         self.model = model
         self.waitLimit = waitLimit
+        totalLimit = Self.maxTotal
         self.idleLimit = idleLimit
         self.clock = clock
         self.parentEnvironment = parentEnvironment
@@ -111,7 +122,9 @@ public actor JudgeGateway: Judge {
             nextToken += 1
             return GatewayEntry(token: nextToken, query: query)
         }
+        for entry in entries { entry.asked = clock.now }
         queued.append(contentsOf: entries)
+        if session?.ready != true { awaitStart() }
         await pump()
         var outcomes: [JudgeOutcome] = []
         outcomes.reserveCapacity(entries.count)
@@ -121,6 +134,12 @@ public actor JudgeGateway: Judge {
         return outcomes
     }
 
+    /// Starts the process ahead of the request that will need it.
+    public func prepare() async {
+        guard !shutDown else { return }
+        if await ensureSession() { touchActivity() }
+    }
+
     /// Ends the process and answers anything still waiting as dropped.
     public func shutdown() async {
         guard !shutDown else { return }
@@ -128,6 +147,7 @@ public actor JudgeGateway: Judge {
         let waiting = queued
         queued = []
         for entry in waiting where !entry.callerGone {
+            entry.timeoutTask?.cancel()
             entry.callerGone = true
             resolve(entry, .dropped(Self.stoppedText))
         }
@@ -174,6 +194,7 @@ public actor JudgeGateway: Judge {
     private func abandon(token: Int) {
         if let entry = queued.first(where: { $0.token == token }) {
             queued.removeAll { $0.token == token }
+            entry.timeoutTask?.cancel()
             entry.callerGone = true
             resolve(entry, .dropped("judge request dropped"))
             return
@@ -197,8 +218,9 @@ public actor JudgeGateway: Judge {
                 await waitUntilSessionGone()
                 continue
             }
+            if session?.ready != true { awaitStart() }
             guard await ensureSession() else { return }
-            guard let session, !session.ending else {
+            guard let session, session.ready, !session.ending else {
                 await waitUntilSessionGone()
                 continue
             }
@@ -210,6 +232,7 @@ public actor JudgeGateway: Judge {
                 line = try JudgeProtocol.request(id: id, model: model, query: entry.query)
             } catch {
                 queued.removeFirst()
+                entry.timeoutTask?.cancel()
                 entry.callerGone = true
                 resolve(entry, .failed("judge request could not be encoded: \(error)"))
                 continue
@@ -219,7 +242,15 @@ public actor JudgeGateway: Judge {
             entry.id = id
             entry.generation = session.generation
             entry.order = nextOrder
-            entry.deadline = clock.now.advanced(by: waitLimit)
+            entry.timeoutTask?.cancel()
+            let now = clock.now
+            entry.deadline = now.advanced(by: waitLimit)
+            entry.limit = waitLimit
+            let total = entry.asked.advanced(by: totalLimit)
+            if entry.waitedForStart, total > now, total < entry.deadline {
+                entry.deadline = total
+                entry.limit = totalLimit
+            }
             sent[id] = entry
             armTimeout(entry)
             touchActivity()
@@ -240,33 +271,55 @@ public actor JudgeGateway: Judge {
         }
     }
 
-    private func armTimeout(_ entry: GatewayEntry) {
-        let token = entry.token
-        let generation = entry.generation
-        let deadline = entry.deadline
-        let clock = clock
-        entry.timeoutTask = Task.detached(priority: .utility) { [weak self] in
-            try? await clock.sleep(until: deadline)
-            await self?.timedOut(token: token, generation: generation, deadline: deadline)
+    /// Nothing can be handed over yet: the total wait of what is queued runs.
+    private func awaitStart() {
+        for entry in queued where entry.timeoutTask == nil {
+            entry.waitedForStart = true
+            entry.deadline = entry.asked.advanced(by: totalLimit)
+            entry.limit = totalLimit
+            armTimeout(entry)
         }
     }
 
-    private func timedOut(token: Int, generation: Int, deadline: Instant) {
-        guard let entry = sent.values.first(where: { $0.token == token }),
-            entry.generation == generation, entry.deadline == deadline, !entry.callerGone
-        else { return }
-        entry.timeoutTask = nil
-        entry.callerGone = true
-        resolve(entry, .failed(timeoutText()))
-        checkOverdue()
+    private func armTimeout(_ entry: GatewayEntry) {
+        let token = entry.token
+        let deadline = entry.deadline
+        let clock = clock
+        entry.timeoutTask = Task.detached(priority: .utility) { [weak self] in
+            // A cancelled wait is over, not passed.
+            do { try await clock.sleep(until: deadline) } catch { return }
+            await self?.timedOut(token: token, deadline: deadline)
+        }
     }
 
-    private func timeoutText() -> String {
-        let parts = waitLimit.components
+    private func timedOut(token: Int, deadline: Instant) {
+        if let entry = sent.values.first(where: { $0.token == token }) {
+            guard entry.deadline == deadline, !entry.callerGone else { return }
+            expire(entry)
+            checkOverdue()
+        } else if let index = queued.firstIndex(where: { $0.token == token }),
+            queued[index].deadline == deadline
+        {
+            // Behind other requests of a ready gateway nothing is being started: it waits its turn.
+            guard session?.ready != true else {
+                queued[index].timeoutTask = nil
+                return
+            }
+            expire(queued.remove(at: index))
+            if let session, !session.ready {
+                Task { await self.endProcess(.overdue) }
+            }
+        }
+    }
+
+    private func expire(_ entry: GatewayEntry) {
+        entry.timeoutTask = nil
+        entry.callerGone = true
+        let parts = entry.limit.components
         let seconds =
             parts.attoseconds == 0
             ? "\(parts.seconds)" : "\(Double(parts.seconds) + Double(parts.attoseconds) / 1e18)"
-        return "judge timed out after \(seconds)s"
+        resolve(entry, .failed("judge timed out after \(seconds)s"))
     }
 
     private func checkOverdue() {
@@ -280,12 +333,12 @@ public actor JudgeGateway: Judge {
     // MARK: - Process lifecycle
 
     private func ensureSession() async -> Bool {
-        if let session, !session.ending { return true }
+        if let session, session.ready, !session.ending { return true }
         if session?.ending == true { await waitUntilSessionGone() }
         if shutDown { return false }
         if starting {
             return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                if let current = self.session, !current.ending {
+                if let current = self.session, current.ready, !current.ending {
                     continuation.resume(returning: true)
                 } else {
                     self.startWaiters.append(continuation)
@@ -340,7 +393,7 @@ public actor JudgeGateway: Judge {
             }
         }
         return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            if let current = self.session, current.generation == generation, !current.ending {
+            if let current = self.session, current.generation == generation, current.ready, !current.ending {
                 continuation.resume(returning: true)
             } else if !self.starting {
                 continuation.resume(returning: false)
@@ -355,12 +408,15 @@ public actor JudgeGateway: Judge {
         session = started
         sessionPath = path
         runningStamp = stamp
+        if shutDown { Self.killGroup(started.pid) }
+        touchActivity()
+    }
+
+    private func startEnded() {
         starting = false
         let waiters = startWaiters
         startWaiters = []
         for waiter in waiters { waiter.resume(returning: true) }
-        lastActivity = clock.now
-        armIdle()
     }
 
     private func spawnFailed(generation: Int, error: any Error) {
@@ -392,8 +448,14 @@ public actor JudgeGateway: Judge {
     }
 
     private func receive(_ line: [UInt8], generation: Int) {
-        guard session?.generation == generation,
-            let (entry, outcome) = JudgeProtocol.take(line, from: &sent)
+        guard let session, session.generation == generation else { return }
+        // The first line is the banner.
+        if !session.ready {
+            session.ready = true
+            touchActivity()
+            startEnded()
+        }
+        guard let (entry, outcome) = JudgeProtocol.take(line, from: &sent)
         else { return }
         entry.timeoutTask?.cancel()
         entry.timeoutTask = nil
@@ -459,6 +521,23 @@ public actor JudgeGateway: Judge {
             }
         }
         if !requeue.isEmpty { queued = requeue + queued }
+        if !ended.ready {
+            // It never took a request. One that keeps exiting fails the waiting like one that exits
+            // with them.
+            if cause == .exited {
+                for entry in queued {
+                    if entry.resends < 1 {
+                        entry.resends += 1
+                    } else {
+                        queued.removeAll { $0 === entry }
+                        entry.timeoutTask?.cancel()
+                        entry.callerGone = true
+                        resolve(entry, .failed("judge exited without answering"))
+                    }
+                }
+            }
+            startEnded()
+        }
         if !shutDown, !queued.isEmpty {
             Task { await self.pump() }
         }

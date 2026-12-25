@@ -12,6 +12,14 @@ public final class Ledger: LedgerStore {
     static let schemaVersion: Int64 = 1
     /// Milliseconds a command waits for another writer.
     private static let busyTimeout: Int32 = 5000
+    /// Milliseconds a switch or owner write waits behind a press transaction. A press can
+    /// legitimately hold the transaction for a LuLu verification cache miss inside it
+    /// (steps 5–6 warm the cache, but a changed LuLu file stamp can still miss there);
+    /// the terminal command must wait out the press (P29), not fail at 5 s. Reads and the
+    /// press lock itself keep their own timeouts (the lock takes none).
+    private static let writeBusyTimeout: Int32 = 30_000
+    /// Milliseconds a write waits before it says so; ordinary writes are done by then.
+    private static let quietWait: Int32 = 200
 
     static let schema = """
         CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -28,6 +36,8 @@ public final class Ledger: LedgerStore {
         CREATE INDEX IF NOT EXISTS history_entry_idx ON history (entry_id, id);
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS entries_lookup_idx ON entries (identity_key, identity_host, identity_port);
+        CREATE TABLE IF NOT EXISTS coral_rules (rule_id TEXT PRIMARY KEY, added INTEGER NOT NULL,
+          entry_id INTEGER);
         """
 
     private static let entryColumns = "id, rule_json, decision_json, decided, last_tried, applied"
@@ -39,6 +49,10 @@ public final class Ledger: LedgerStore {
 
     private let database: Database
     private let path: String
+    /// Called once, when a switch or owner write has to wait behind a press.
+    public var onWait: (() -> Void)?
+    /// `coralRuleIDs` as last read: good until this or another connection writes.
+    private var ruleIDs: (revision: Int64, ids: Set<String>)?
 
     /// Creates the folder and the database if they are missing. Throws for a damaged or newer database.
     public init(_ file: URL) throws {
@@ -57,10 +71,11 @@ public final class Ledger: LedgerStore {
         let report = try database.rows("PRAGMA quick_check") { $0.text(0) }
         guard report == ["ok"] else { throw LedgerError(description: "the ledger is damaged") }
 
-        let indexed = try database.rows(
-            "SELECT 1 FROM sqlite_master WHERE name = 'entries_lookup_idx'"
+        // A ledger of the older version lacks what was added since; the schema is the same version.
+        let added = try database.rows(
+            "SELECT name FROM sqlite_master WHERE name IN ('entries_lookup_idx', 'coral_rules')"
         ) { _ in true }
-        if version == 0 || indexed.isEmpty {
+        if version == 0 || added.count < 2 {
             try transaction {
                 try Self.check(version: try userVersion(), allowingNew: true)
                 try database.script(Self.schema)
@@ -83,8 +98,15 @@ public final class Ledger: LedgerStore {
     public func setOn(_ on: Bool) throws {
         try write {
             try setSetting("acting", to: on ? "1" : "0")
-            if on { try database.run("DELETE FROM settings WHERE key = 'paused'") }
+            if on {
+                try database.run("DELETE FROM settings WHERE key = 'paused'")
+                try setSetting("switched_on", to: String(try timesSwitchedOn() + 1))
+            }
         }
+    }
+
+    public func timesSwitchedOn() throws -> Int {
+        try setting("switched_on").flatMap(Int.init) ?? 0
     }
 
     func setting(_ key: String) throws -> String? {
@@ -137,6 +159,15 @@ public final class Ledger: LedgerStore {
             let changed = effective != old.decision
             let applied = old.applied && old.rule.uuid == rule.uuid
             let decided = changed ? seconds : Int64(old.decided.timeIntervalSince1970)
+            // The entry is about to lose the id of a rule it saved earlier.
+            if !old.rule.uuid.isEmpty, old.rule.uuid != rule.uuid {
+                try database.run(
+                    """
+                    INSERT OR IGNORE INTO coral_rules (rule_id, added, entry_id)
+                    SELECT ?, ?, id FROM entries WHERE id = ? AND source <> 'owner'
+                      AND (applied = 1 OR id IN (SELECT entry_id FROM history WHERE applied = 1))
+                    """, [.text(old.rule.uuid), .integer(seconds), .integer(old.id)])
+            }
             try database.run(
                 """
                 UPDATE entries SET rule_json = ?, decision_json = ?, decided = ?, last_tried = ?,
@@ -237,6 +268,34 @@ public final class Ledger: LedgerStore {
         }
     }
 
+    public func addCoralRule(_ ruleID: String, entry: Int64?, at date: Date) throws {
+        try write {
+            try database.run(
+                "INSERT OR IGNORE INTO coral_rules (rule_id, added, entry_id) VALUES (?, ?, ?)",
+                [
+                    .text(ruleID), .integer(Int64(date.timeIntervalSince1970)),
+                    entry.map(Database.Value.integer) ?? .null,
+                ])
+        }
+    }
+
+    /// The history is large, so the ids are read once per change of the database. A ledger carried
+    /// over from the older version has no `coral_rules` rows and says only in its entries and
+    /// history that a rule was saved.
+    public func coralRuleIDs() throws -> Set<String> {
+        let now = try revision()
+        if let ruleIDs, ruleIDs.revision == now { return ruleIDs.ids }
+        let sql = """
+            SELECT json_extract(rule_json, '$.uuid') FROM entries
+            WHERE source <> 'owner'
+              AND (applied = 1 OR id IN (SELECT entry_id FROM history WHERE applied = 1))
+            UNION SELECT rule_id FROM coral_rules
+            """
+        let ids = Set(try database.rows(sql) { $0.text(0) })
+        ruleIDs = (now, ids)
+        return ids
+    }
+
     // MARK: Transactions
 
     public func revision() throws -> Int64 {
@@ -262,8 +321,22 @@ public final class Ledger: LedgerStore {
     }
 
     /// Waits for other writers and refuses a database that a newer Coral has taken over.
+    /// Switch and owner writes wait out a held press transaction (see `writeBusyTimeout`).
     private func write<Result>(_ body: () throws -> Result) throws -> Result {
-        try transaction {
+        // `data_version` does not move for this connection's own writes.
+        ruleIDs = nil
+        if let notice = onWait {
+            sqlite3_busy_timeout(database.handle, Self.quietWait)
+            if sqlite3_exec(database.handle, "BEGIN IMMEDIATE", nil, nil, nil) & 0xff == SQLITE_BUSY {
+                onWait = nil
+                notice()
+            } else {
+                sqlite3_exec(database.handle, "ROLLBACK", nil, nil, nil)
+            }
+        }
+        sqlite3_busy_timeout(database.handle, Self.writeBusyTimeout)
+        defer { sqlite3_busy_timeout(database.handle, Self.busyTimeout) }
+        return try transaction {
             try Self.check(version: try userVersion(), allowingNew: false)
             return try body()
         }
@@ -473,7 +546,10 @@ private struct StoredRule: Codable {
                 .decode(Int.self, forKey: .lower)
         }
         let matchType: MatchType
-        if let word = try? values.decode(String.self, forKey: .matchType) {
+        // Rows of older versions may lack it; their rules were all exact.
+        if try !values.contains(.matchType) || values.decodeNil(forKey: .matchType) {
+            matchType = .exact
+        } else if let word = try? values.decode(String.self, forKey: .matchType) {
             guard let known = Self.matchTypes.first(where: { $0.0 == word }) else {
                 throw LedgerError(description: "the ledger holds an unknown match type")
             }
@@ -541,6 +617,7 @@ private final class Database {
     enum Value {
         case integer(Int64)
         case text(String)
+        case null
     }
 
     struct Row {
@@ -600,6 +677,7 @@ private final class Database {
                 case .integer(let number): sqlite3_bind_int64(statement, index, number)
                 case .text(let text):
                     sqlite3_bind_text(statement, index, text, Int32(text.utf8.count), transient)
+                case .null: sqlite3_bind_null(statement, index)
                 }
             guard code == SQLITE_OK else { throw error() }
         }
