@@ -5,6 +5,20 @@ import Testing
 
 @testable import CoralMac
 
+private enum PutBackCase: Sendable {
+    case switchedOff, locked, otherAlert
+}
+
+/// Stands in for the listener's queue: presses started beside a test all run here.
+@globalActor private actor PressSide {
+    static let shared = PressSide()
+}
+
+/// Test-only: the press is only ever entered on `PressSide`.
+private struct PressBox: @unchecked Sendable {
+    let press: Press
+}
+
 @Suite struct PressTests {
     private static let lulu = ProcessIdentity(pid: 500, startSeconds: 10, startMicroseconds: 20)
     private static let programPath = "/opt/invented/tool"
@@ -70,9 +84,11 @@ import Testing
             return result
         }
 
-        func press(_ action: RuleAction, in window: WindowToken) -> PressAttempt {
+        func press(
+            _ action: RuleAction, in window: WindowToken, unless refusal: () -> String?
+        ) -> PressAttempt {
             beforePress?()
-            let attempt = fake.press(action, in: window)
+            let attempt = fake.press(action, in: window, unless: refusal)
             afterPress?()
             return attempt
         }
@@ -155,6 +171,7 @@ import Testing
 
         func isOn() throws -> Bool { try fake.isOn() }
         func setOn(_ on: Bool) throws { try fake.setOn(on) }
+        func timesSwitchedOn() throws -> Int { try fake.timesSwitchedOn() }
         func record(_ rule: LuLuRule, _ decision: Decision, at date: Date) throws -> Int64 {
             try fake.record(rule, decision, at: date)
         }
@@ -168,6 +185,10 @@ import Testing
         }
         func history(_ id: Int64) throws -> [LedgerHistory] { try fake.history(id) }
         func ownerChoices() throws -> [OwnerChoice] { try fake.ownerChoices() }
+        func coralRuleIDs() throws -> Set<String> { try fake.coralRuleIDs() }
+        func addCoralRule(_ ruleID: String, entry: Int64?, at date: Date) throws {
+            try fake.addCoralRule(ruleID, entry: entry, at: date)
+        }
         func removeOwnerDecision(_ id: Int64) throws { try fake.removeOwnerDecision(id) }
         func revision() throws -> Int64 { try fake.revision() }
         func withPressLock<Value>(_ body: (LockedLedger) throws -> Value) throws -> Value? {
@@ -188,10 +209,13 @@ import Testing
         let windows: HookWindows
         let verifierHook: HookVerifier
         let ledger: HookLedger
+        let folder = try! TemporaryFolder()
+        var lockFile: URL { folder.url.appending(path: "press.lock") }
         let operations = Locked(0)
         let press: Press
 
-        init() {
+        /// With `policyAt`, the press reads that file, as the listener does.
+        init(policyAt: URL? = nil) {
             // One clock for the fakes whose faults sleep on it, and the press itself the harness clock.
             let clock = self.clock
             verifier = FakeProgramVerifier(clock: clock)
@@ -210,10 +234,14 @@ import Testing
             let verifierHook = self.verifierHook
             let windowsAny = self.windows
             let ledgerAny = self.ledger
+            let lockFile = folder.url.appending(path: "press.lock")
             press = Press(
                 windows: windowsAny, verifier: verifierHook, rules: rules, ledger: ledgerAny,
                 journal: journal, session: session, clock: clock, wall: clock.wall,
-                policyData: { policyFile.value }, policyHome: "/invented/home",
+                policyData: {
+                    if let policyAt { return try PrivateFile.readPolicy(policyAt) }
+                    return policyFile.value
+                }, policyHome: "/invented/home", lockFile: lockFile,
                 makeOperation: {
                     let next = operations.update { count in
                         count += 1
@@ -226,13 +254,15 @@ import Testing
 
         /// A new press over the same fakes, as after a restart. The policy closure captures the
         /// file store, never the harness.
+        /// The old process is gone and with it its press lock, which here another file stands for.
         func restarted() -> Press {
             let policyFile = self.policyFile
             return Press(
                 windows: self.windows, verifier: self.verifierHook, rules: self.rules,
                 ledger: self.ledger, journal: self.journal, session: self.session,
                 clock: self.clock, wall: self.clock.wall,
-                policyData: { policyFile.value }, policyHome: "/invented/home", pid: 999)
+                policyData: { policyFile.value }, policyHome: "/invented/home",
+                lockFile: folder.url.appending(path: "restarted.lock"), pid: 999)
         }
 
         func snapshot(
@@ -305,6 +335,12 @@ import Testing
                 expiration: expiration, pid: nil, temporary: temporary)
         }
 
+        /// A press that runs beside the test, on one actor like the listener's presses.
+        func start(_ order: PressOrder) -> Task<PressReport, Never> {
+            let box = PressBox(press: press)
+            return Task { @PressSide in await box.press.press(order) }
+        }
+
         var changes: [FakeWindowDriver.Change] { windowsFake.state.value.changes }
         var presses: [FakeWindowDriver.Change] {
             changes.filter { if case .press = $0 { true } else { false } }
@@ -351,7 +387,7 @@ import Testing
         }
         #expect(h.journalState.intent?.operation == "op-1", "the intent stays until its record is stored")
         #expect(h.journalState.pressed.count == 1)
-        try await h.press.retireIntent(operation: "op-1")
+        try h.press.retireIntent(operation: "op-1")
         #expect(h.journalState.intent == nil)
         #expect(h.journalState.pressed.count == 1, "the mark goes only when the window is proven gone")
     }
@@ -394,9 +430,7 @@ import Testing
         let h = Harness()
         let snapshot = h.ready(closes: false)
         h.windowsFake.faults.set(.fail("invented accessibility error"), on: .press)
-        let pressActor = h.press
-        let pressOrder = h.allow(snapshot)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.allow(snapshot))
         await h.clock.waitForSleepers(1)
         h.clock.advance(by: .seconds(11))
         let report = await task.value
@@ -462,9 +496,7 @@ import Testing
         let h = Harness()
         let snapshot = h.ready()
         h.showSavedRule(h.savedRule("old", created: 1_800_000_000 - 3 * 86_400))
-        let pressActor = h.press
-        let pressOrder = h.allow(snapshot)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.allow(snapshot))
         await h.clock.waitForSleepers(1)
         h.clock.advance(by: .seconds(11))
         let report = await task.value
@@ -478,9 +510,7 @@ import Testing
     func vanishedWindowConfirmsNothing() async {
         let h = Harness()
         let snapshot = h.ready()
-        let pressActor = h.press
-        let pressOrder = h.allow(snapshot)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.allow(snapshot))
         await h.clock.waitForSleepers(1)
         #expect(h.windowsFake.state.value.windows.isEmpty, "the fake window closed on press")
         h.clock.advance(by: .seconds(11))
@@ -508,7 +538,7 @@ import Testing
         // identical rule already in its "before" ids, once its own window is gone.
         let firstReport = await h.press.press(h.allow(first))
         #expect(firstReport.result == .confirmed(savedRuleID: "twin-rule-2"))
-        try await h.press.retireIntent(operation: firstReport.operation!)
+        try h.press.retireIntent(operation: firstReport.operation!)
         let secondReport = await h.press.press(h.allow(second))
         #expect(secondReport.result == .confirmed(savedRuleID: "twin-rule"))
         var pressedWindows: Set<WindowToken> = []
@@ -544,6 +574,30 @@ import Testing
             h.changes.contains(.putBack(snapshot.duration, snapshot.id.window)),
             "the aborted attempt puts back only the value that is still exactly Coral's")
         #expect(journalIsClean(h))
+    }
+
+    @Test(
+        "a duration goes back only with a usable session and in the very same alert, also after listen off",
+        arguments: [(PutBackCase.switchedOff, true), (.locked, false), (.otherAlert, false)])
+    fileprivate func putBackConditions(change: PutBackCase, putsBack: Bool) async {
+        let h = Harness()
+        let snapshot = h.ready()
+        h.windows.afterSetDuration = { [weak h] in
+            guard let h else { return }
+            switch change {
+            case .switchedOff: h.ledgerFake.state.update { $0.on = false }
+            case .locked: h.session.state.update { $0 = .locked }
+            case .otherAlert:
+                // The window shows another alert that happens to have the same scope and duration.
+                let other = h.snapshot(
+                    stamp: "10:00:02", scope: .remoteEndpoint, duration: .expires(hours: 23, minutes: 0))
+                h.windowsFake.state.update { $0.windows = [.full(other)] }
+            }
+        }
+        let report = await h.press.press(h.allow(snapshot, duration: .hours(23)))
+        #expect(abort(report) != nil)
+        #expect(h.presses.isEmpty)
+        #expect(h.changes.contains(.putBack(snapshot.duration, snapshot.id.window)) == putsBack)
     }
 
     @Test("P18: a journal that cannot be written means no press, intent and mark removed")
@@ -599,10 +653,42 @@ import Testing
         let snapshot = h.ready()
         h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule()) }
         _ = await h.press.press(h.allow(snapshot))
-        try? await h.press.retireIntent(operation: "op-1")
+        try? h.press.retireIntent(operation: "op-1")
         h.windowsFake.state.update { $0.windows = [.full(snapshot)] }
         let again = await h.press.press(h.allow(snapshot))
-        #expect(abort(again) == .refused("this window was already pressed"))
+        #expect(abort(again) == .refused("this alert was already pressed"))
+        #expect(h.presses.count == 1)
+    }
+
+    @Test("the pressed window showing another alert is pressed for that one")
+    func anotherAlertSameWindow() async throws {
+        let h = Harness()
+        let first = h.ready()
+        h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule()) }
+        let report = await h.press.press(h.allow(first))
+        try h.press.retireIntent(operation: try #require(report.operation))
+        let second = h.snapshot(number: 1, stamp: "10:00:09")
+        h.windowsFake.state.update { $0.windows = [.full(second)] }
+        h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule("second")) }
+        let again = await h.press.press(h.allow(second))
+        #expect(abort(again) == nil)
+        #expect(h.presses.count == 2)
+        #expect(h.journalState.pressed.map(\.fingerprint) == [first.id.fingerprint, second.id.fingerprint])
+    }
+
+    @Test("the pressed window showing only another host is the same alert, never pressed again")
+    func anotherShownHostSameWindow() async throws {
+        let h = Harness()
+        let first = h.ready()
+        h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule()) }
+        let report = await h.press.press(h.allow(first))
+        try h.press.retireIntent(operation: try #require(report.operation))
+        let changed = h.snapshot(shown: "other.example")
+        h.windowsFake.state.update { $0.windows = [.full(changed)] }
+        // Should it press after all, this ends the confirmation at once.
+        h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule("wrong", port: "8443")) }
+        let again = await h.press.press(h.allow(changed))
+        #expect(abort(again) == .refused("this alert was already pressed"))
         #expect(h.presses.count == 1)
     }
 
@@ -612,11 +698,9 @@ import Testing
         let snapshot = h.ready(closes: false)
         let other = h.snapshot(number: 2)
         h.windowsFake.state.update { $0.windows.append(.full(other)) }
-        let pressActor = h.press
-        let pressOrder = h.allow(snapshot)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.allow(snapshot))
         await h.clock.waitForSleepers(1)
-        let second = await h.press.press(h.allow(other))
+        let second = await h.start(h.allow(other)).value
         #expect(abort(second) == .busy)
         h.clock.advance(by: .seconds(11))
         _ = await task.value
@@ -774,7 +858,9 @@ import Testing
             }
             #expect(h.presses.isEmpty)
             #expect(journalIsClean(h))
-            #expect(h.changes.contains(.putBack(snapshot.duration, snapshot.id.window)))
+            // Behind a locked screen nothing is put back.
+            let putBack = h.changes.contains(.putBack(snapshot.duration, snapshot.id.window))
+            #expect(putBack == (abort(report) != .changed("the screen is locked")), "\(name)")
         }
     }
 
@@ -785,7 +871,7 @@ import Testing
         return Press(
             windows: h.windows, verifier: h.verifierHook, rules: h.rules, ledger: h.ledger,
             journal: journal, session: h.session, clock: h.clock, wall: h.clock.wall,
-            policyData: { policyFile.value }, policyHome: "/invented/home",
+            policyData: { policyFile.value }, policyHome: "/invented/home", lockFile: h.lockFile,
             makeOperation: {
                 let next = operations.update { count in
                     count += 1
@@ -811,8 +897,8 @@ import Testing
         #expect(h.presses.isEmpty)
         // The book retires the operation from the report (covered in AlertBookTests); the
         // retry of that removal succeeds, so the next press is not wedged on the intent.
-        try await press.retireIntent(operation: "op-1")
-        #expect(h.journalState.intent == nil)
+        try press.retireIntent(operation: "op-1")
+        #expect(journalIsClean(h), "a press never sent leaves no pressed mark")
         h.ledger.beforePressLock = nil
         h.session.state.update { $0 = .usable }
         h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule()) }
@@ -821,6 +907,31 @@ import Testing
         let retry = await press.press(h.allow(fresh))
         #expect(retry.result == .confirmed(savedRuleID: "saved-1"))
         #expect(h.presses.count == 1)
+    }
+
+    @Test("recovery drops a leaked intent this run never pressed, and its mark, without a stop")
+    func recoveryKnowsAnUnsentIntent() async {
+        let h = Harness()
+        let snapshot = h.ready()
+        let hookJournal = HookJournal(fake: h.journal)
+        hookJournal.fault = .failRemovalOnce
+        let press = pressWithJournal(h, hookJournal)
+        h.ledger.beforePressLock = { [weak h] in h?.session.state.update { $0 = .locked } }
+        _ = await press.press(h.allow(snapshot))
+        let recovery = press.recover()
+        #expect(recovery.stopReason == nil)
+        #expect(journalIsClean(h))
+    }
+
+    @Test("retiring the intent of a press that was sent keeps its pressed mark")
+    func retiringASentPressKeepsItsMark() async throws {
+        let h = Harness()
+        let snapshot = h.ready()
+        h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule()) }
+        let report = await h.press.press(h.allow(snapshot))
+        try h.press.retireIntent(operation: report.operation!)
+        #expect(h.journalState.intent == nil)
+        #expect(h.journalState.pressed.count == 1)
     }
 
     @Test("B2: an intent that persisted despite a flush error is removed on abort")
@@ -836,6 +947,115 @@ import Testing
             return
         }
         #expect(report.operation == nil, "the abort path removed the persisted intent")
+        #expect(h.presses.isEmpty)
+        #expect(journalIsClean(h))
+    }
+
+    /// The driver walks the window once more inside `press`, after the final guard.
+    private func refusedDuringWalk(
+        _ name: String, close: Bool, during: @escaping (Harness) -> Void,
+        undo: @escaping (Harness) -> Void, refusal: PressAbort
+    ) async {
+        let h = Harness()
+        let snapshot = h.ready()
+        if close { h.verifier.state.update { _ = $0.exited.insert(4242) } }
+        let order = close ? h.close(snapshot) : h.allow(snapshot)
+        h.windows.beforePress = { [weak h] in h.map(during) }
+        // Set before the refused attempt: a press that slips through confirms and fails, not waits.
+        if !close {
+            h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule()) }
+        }
+        let report = await h.press.press(order)
+        #expect(abort(report) == refusal, "\(name)")
+        #expect(report.operation == nil, "\(name)")
+        #expect(h.presses.isEmpty, "\(name)")
+        #expect(journalIsClean(h), "\(name)")
+
+        // Once the cause is gone the same alert is pressed: nothing marked it as done.
+        undo(h)
+        h.windows.beforePress = nil
+        // The book re-reads the window after an abort: what we set and did not put back still shows.
+        guard case .reading(.full(let fresh)) = h.windows.read(snapshot.id.window) else {
+            Issue.record("\(name): the window is gone")
+            return
+        }
+        let retry = await h.press.press(close ? h.close(fresh) : h.allow(fresh))
+        #expect(retry.result == (close ? .closed : .confirmed(savedRuleID: "saved-1")), "\(name)")
+        #expect(h.presses.count == 1, "\(name)")
+    }
+
+    @Test("S2: a lock, a stop file or a returned process id during the driver's walk stops the press")
+    func refusedRightBeforeThePress() async {
+        for close in [false, true] {
+            await refusedDuringWalk(
+                "lock, close \(close)", close: close,
+                during: { $0.session.state.update { $0 = .locked } },
+                undo: { $0.session.state.update { $0 = .usable } },
+                refusal: .changed("the screen is locked"))
+            await refusedDuringWalk(
+                "stop file, close \(close)", close: close,
+                during: {
+                    $0.journal.state.update {
+                        $0.stop = StopRecord(
+                            reason: "invented", at: Date(timeIntervalSince1970: 0), pid: 1)
+                    }
+                },
+                undo: { $0.journal.state.update { $0.stop = nil } },
+                refusal: .changed("Coral is stopped"))
+        }
+        await refusedDuringWalk(
+            "process id back", close: true,
+            during: { $0.verifier.state.update { _ = $0.exited.remove(4242) } },
+            undo: { $0.verifier.state.update { _ = $0.exited.insert(4242) } },
+            refusal: .changed("the program is running again"))
+    }
+
+    @Test("S-a: a policy edited during the driver's walk, or a new Allow before a close, stops the press")
+    func ownerChangeRightBeforeThePress() async {
+        for close in [false, true] {
+            await refusedDuringWalk(
+                "policy, close \(close)", close: close,
+                during: { $0.policyFile.update { $0 = PressTests.policyV2 } },
+                undo: { $0.policyFile.update { $0 = PressTests.policyV1 } },
+                refusal: .changed("the policy changed"))
+        }
+        await refusedDuringWalk(
+            "owner allow", close: true,
+            during: { $0.showSavedRule($0.savedRule("owner-new", port: "8443", expiration: 1_900_000_000)) },
+            undo: { $0.rules.state.update { $0 = [] } },
+            refusal: .changed("an Allow rule for this program appeared"))
+    }
+
+    @Test("a rule of an entry applied only in its history is Coral's own, not an owner decision")
+    func historyAppliedRuleIsCoralsOwn() async throws {
+        let h = Harness()
+        let snapshot = h.ready()
+        let decision = Decision(verdict: .allow, source: .judge, reason: "invented")
+        let old = h.savedRule("old-own")
+        let id = try h.ledgerFake.record(old, decision, at: h.clock.date)
+        h.ledgerFake.state.update {
+            $0.history[id] = [LedgerHistory(decided: h.clock.date, decision: decision, applied: true)]
+        }
+        h.showSavedRule(old)
+        h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule("new", action: .block)) }
+        let report = await h.press.press(h.block(snapshot))
+        #expect(abort(report) == nil)
+        #expect(h.presses.count == 1)
+    }
+
+    @Test func replacingThePolicyInTheMiddleOfAPressStopsIt() async throws {
+        let folder = try TemporaryFolder()
+        let paths = CoralPaths(home: folder.url)
+        let new = folder.url.appending(path: "new.toml")
+        try PrivateFile.write(PressTests.policyV2, to: new)
+        try PrivateFile.write(PressTests.policyV1, to: paths.policy)
+        let h = Harness(policyAt: paths.policy)
+        let snapshot = h.ready()
+        h.windows.beforeSelectScope = {
+            _ = try? PolicyCommand.use(paths, file: new, home: folder.url.path(percentEncoded: false))
+        }
+        let report = await h.press.press(h.allow(snapshot))
+        #expect(abort(report) == .changed("the policy changed"))
         #expect(h.presses.isEmpty)
         #expect(journalIsClean(h))
     }
@@ -1010,9 +1230,7 @@ import Testing
         let h = Harness()
         let snapshot = h.ready(closes: false)
         h.verifier.state.update { _ = $0.exited.insert(4242) }
-        let pressActor = h.press
-        let pressOrder = h.close(snapshot)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.close(snapshot))
         await h.clock.waitForSleepers(1)
         h.clock.advance(by: .seconds(6))
         let report = await task.value
@@ -1025,14 +1243,14 @@ import Testing
         #expect(h.stopRecord == nil)
         #expect(h.journalState.watches == [watch])
         // F22: a new Block rule for that path inside the watch stops Coral (book's stop on ruleAppeared).
-        let found = await h.press.checkWatch(watch)
+        let found = h.press.checkWatch(watch)
         #expect(found == .clear)
         h.showSavedRule(h.savedRule("relaunched-block", action: .block, host: "other.example"))
-        #expect(await h.press.checkWatch(watch) == .ruleAppeared("relaunched-block"))
+        #expect(h.press.checkWatch(watch) == .ruleAppeared("relaunched-block"))
         h.clock.advance(by: .seconds(121))
-        #expect(await h.press.checkWatch(watch) == .expired)
+        #expect(h.press.checkWatch(watch) == .expired)
         // The slot is free once the book's record effect has retired the intent: a live alert presses now.
-        try await h.press.retireIntent(operation: report.operation!)
+        try h.press.retireIntent(operation: report.operation!)
         let live = h.snapshot(number: 2, pid: 4343)
         h.windowsFake.state.update { $0.windows.append(.full(live)) }
         h.verifier.state.update { $0.outcomes[4343] = .verified(h.verified(pid: 4343)) }
@@ -1147,14 +1365,12 @@ import Testing
     func restartAfterPressRuleSaved() async throws {
         let h = Harness()
         let snapshot = h.ready(closes: false)
-        let pressActor = h.press
-        let pressOrder = h.allow(snapshot)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.allow(snapshot))
         await h.clock.waitForSleepers(1)
         #expect(h.journalState.intent?.operation == "op-1")
         h.showSavedRule(h.savedRule())
         let restarted = h.restarted()
-        let recovery = await restarted.recover()
+        let recovery = restarted.recover()
         #expect(recovery.stopReason == nil)
         #expect(recovery.failure == nil)
         #expect(recovery.completed.map(\.operation) == ["op-1"])
@@ -1166,7 +1382,7 @@ import Testing
         #expect(try h.ledgerFake.entry(ledgerID)?.applied == true)
         #expect(recovery.state.intent == nil)
         #expect(recovery.state.pressed.count == 1)
-        let again = await restarted.recover()
+        let again = restarted.recover()
         #expect(again.completed.isEmpty, "each operation id completes once")
         task.cancel()
         _ = await task.value
@@ -1178,12 +1394,10 @@ import Testing
     func restartAfterPressNoRule() async {
         let h = Harness()
         let snapshot = h.ready(closes: false)
-        let pressActor = h.press
-        let pressOrder = h.allow(snapshot)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.allow(snapshot))
         await h.clock.waitForSleepers(1)
         let restarted = h.restarted()
-        let recovery = await restarted.recover()
+        let recovery = restarted.recover()
         #expect(recovery.stopReason != nil)
         #expect(recovery.completed.isEmpty)
         #expect(h.stopRecord?.reason == recovery.stopReason, "the stop file is stored before the intent goes")
@@ -1204,14 +1418,12 @@ import Testing
         let h = Harness()
         let snapshot = h.ready()
         h.ledgerFake.faults.set(.hang, on: .pressLock)
-        let pressActor = h.press
-        let pressOrder = h.allow(snapshot)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.allow(snapshot))
         await h.ledgerFake.faults.waitUntilHung(.pressLock)
         #expect(h.journalState.intent?.operation == "op-1")
         #expect(h.presses.isEmpty)
         let restarted = h.restarted()
-        let recovery = await restarted.recover()
+        let recovery = restarted.recover()
         #expect(recovery.stopReason != nil)
         #expect(h.stopRecord != nil, "stop stored before intent removal")
         #expect(h.journalState.intent == nil)
@@ -1227,13 +1439,11 @@ import Testing
             let h = Harness()
             let snapshot = h.ready()
             h.windowsFake.faults.set(.hang, on: call)
-            let pressActor = h.press
-            let pressOrder = h.allow(snapshot)
-            let task = Task { await pressActor.press(pressOrder) }
+            let task = h.start(h.allow(snapshot))
             await h.windowsFake.faults.waitUntilHung(call)
             #expect(h.journalState.intent == nil)
             let restarted = h.restarted()
-            let recovery = await restarted.recover()
+            let recovery = restarted.recover()
             #expect(recovery.stopReason == nil)
             #expect(recovery.failure == nil)
             #expect(recovery.damaged == nil)
@@ -1281,16 +1491,14 @@ import Testing
         h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule()) }
         let firstReport = await h.press.press(h.allow(first))
         #expect(firstReport.result == .confirmed(savedRuleID: "saved-1"))
-        try await h.press.retireIntent(operation: firstReport.operation!)
+        try h.press.retireIntent(operation: firstReport.operation!)
         // Crash during the second press, after its intent, before its button.
         h.windows.afterPress = nil
         h.ledgerFake.faults.set(.hang, on: .pressLock)
-        let pressActor = h.press
-        let pressOrder = h.allow(second)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.allow(second))
         await h.ledgerFake.faults.waitUntilHung(.pressLock)
         let restarted = h.restarted()
-        let recovery = await restarted.recover()
+        let recovery = restarted.recover()
         #expect(recovery.stopReason != nil)
         #expect(h.presses == [.press(.allow, first.id.window)], "the first press stands, alone")
         #expect(
@@ -1305,13 +1513,11 @@ import Testing
         let h = Harness()
         let snapshot = h.ready(closes: false)
         h.verifier.state.update { _ = $0.exited.insert(4242) }
-        let pressActor = h.press
-        let pressOrder = h.close(snapshot)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.close(snapshot))
         await h.clock.waitForSleepers(1)
         #expect(h.journalState.intent?.duration == .once)
         let restarted = h.restarted()
-        let recovery = await restarted.recover()
+        let recovery = restarted.recover()
         #expect(recovery.stopReason == nil)
         #expect(recovery.failure == nil)
         #expect(recovery.state.intent == nil)
@@ -1341,12 +1547,13 @@ import Testing
         let press = Press(
             windows: h.windows, verifier: h.verifier, rules: h.rules, ledger: h.ledger,
             journal: file, session: h.session, clock: h.clock, wall: h.clock.wall,
-            policyData: { policyFile.value }, policyHome: "/invented/home", pid: 999)
-        let recovery = await press.recover()
+            policyData: { policyFile.value }, policyHome: "/invented/home", lockFile: h.lockFile,
+            pid: 999)
+        let recovery = press.recover()
         #expect(recovery.damaged != nil)
         #expect(recovery.stopReason == nil)
         #expect(h.stopRecord == nil, "a damaged journal is not quietly stopped over")
-        let again = await press.recover()
+        let again = press.recover()
         #expect(again.damaged != nil, "still damaged until the owner removes the file")
         let report = await press.press(h.allow(snapshot))
         #expect(abort(report) != nil)
@@ -1356,14 +1563,14 @@ import Testing
     @Test("Recovery with an empty journal is ready and watches that expired are dropped")
     func recoveryEmptyAndExpiredWatch() async throws {
         let h = Harness()
-        let fresh = await h.press.recover()
+        let fresh = h.press.recover()
         #expect(fresh.state == JournalState())
         #expect(fresh.damaged == nil && fresh.stopReason == nil && fresh.failure == nil)
         let expired = Watch(
             operation: "old", path: PressTests.programPath, ruleIDsBefore: [],
             until: h.clock.date.addingTimeInterval(-1))
         h.journal.state.update { $0.journal.watches = [expired] }
-        let recovered = await h.press.recover()
+        let recovered = h.press.recover()
         #expect(recovered.state.watches.isEmpty)
         #expect(h.journalState.watches.isEmpty)
     }
@@ -1377,10 +1584,10 @@ import Testing
         #expect(report.result == .confirmed(savedRuleID: "saved-1"))
         // Simulate a crash before the book retired the intent: a fresh Press recovers it.
         let restarted = h.restarted()
-        let recovery = await restarted.recover()
+        let recovery = restarted.recover()
         #expect(recovery.completed.map(\.operation) == ["op-1"])
         #expect(try h.ledgerFake.entry(report.ledgerID!)?.applied == true)
-        let second = await restarted.recover()
+        let second = restarted.recover()
         #expect(second.completed.isEmpty)
     }
 
@@ -1391,9 +1598,7 @@ import Testing
         let h = Harness()
         let snapshot = h.ready(closes: false)
         h.showSavedRule(h.savedRule("before-1", action: .block, host: "other.example"))
-        let pressActor = h.press
-        let pressOrder = h.allow(snapshot)
-        let task = Task { await pressActor.press(pressOrder) }
+        let task = h.start(h.allow(snapshot))
         await h.clock.waitForSleepers(1)
         let intent = h.journalState.intent
         #expect(intent?.operation == "op-1")
@@ -1409,5 +1614,281 @@ import Testing
         #expect(intent?.ledgerID != nil)
         task.cancel()
         _ = await task.value
+    }
+
+    // MARK: - Killed at every step (4.1)
+
+    /// Ends the "process" at the n-th thing Press does outside itself: from there on nothing it asks
+    /// for has any effect. A dead process writes, changes and presses nothing.
+    private final class Kill: Sendable {
+        private let at: Int
+        let steps = Locked<[String]>([])
+        let dead = Locked(false)
+
+        init(at: Int) { self.at = at }
+
+        func step(_ name: String) {
+            let count = steps.update {
+                $0.append(name)
+                return $0.count
+            }
+            if count == at { dead.update { $0 = true } }
+        }
+
+        func write(_ name: String) throws {
+            step(name)
+            if dead.value { throw HookSaveError() }
+        }
+
+        func control(_ name: String, _ change: () -> ControlResult) -> ControlResult {
+            step(name)
+            return dead.value ? .refused("the process is gone") : change()
+        }
+    }
+
+    private struct KillWindows: WindowDriver {
+        let inner: HookWindows
+        let kill: Kill
+
+        func isPermitted() -> Bool {
+            kill.step("permission")
+            return inner.isPermitted()
+        }
+        func requestPermission() {}
+        func list() -> Result<WindowList, WindowsUnavailable> { inner.list() }
+        func read(_ window: WindowToken) -> WindowRead {
+            kill.step("window read")
+            return inner.read(window)
+        }
+        func isUnchanged(lulu: ProcessIdentity) -> Bool {
+            kill.step("LuLu check")
+            return inner.isUnchanged(lulu: lulu)
+        }
+        func ownerActivity(_ window: WindowToken) -> OwnerActivity? {
+            kill.step("owner activity")
+            return inner.ownerActivity(window)
+        }
+        func openDetails(_ window: WindowToken) -> ControlResult { inner.openDetails(window) }
+        func selectRemoteEndpoint(_ window: WindowToken) -> ControlResult {
+            kill.control("scope") { inner.selectRemoteEndpoint(window) }
+        }
+        func setDuration(_ duration: RuleDuration, in window: WindowToken) -> ControlResult {
+            kill.control("duration") { inner.setDuration(duration, in: window) }
+        }
+        func putBack(
+            _ original: ShownDuration, ifStill ours: RuleDuration, in window: WindowToken
+        ) -> ControlResult {
+            kill.control("put back") { inner.putBack(original, ifStill: ours, in: window) }
+        }
+        func press(
+            _ action: RuleAction, in window: WindowToken, unless refusal: () -> String?
+        ) -> PressAttempt {
+            kill.step("button")
+            if kill.dead.value { return .changed("the process is gone") }
+            let attempt = inner.press(action, in: window, unless: refusal)
+            kill.step("button pressed")
+            return attempt
+        }
+    }
+
+    private struct KillVerifier: ProgramVerifier {
+        let inner: HookVerifier
+        let kill: Kill
+
+        func verify(_ request: VerificationRequest) async -> VerificationOutcome {
+            kill.step("second program check")
+            return await inner.verify(request)
+        }
+        func isUnchanged(_ program: VerifiedProgram) -> Bool {
+            kill.step("program check")
+            return inner.isUnchanged(program)
+        }
+        func hasExited(pid: Int32) -> Bool { inner.hasExited(pid: pid) }
+    }
+
+    private struct KillRules: RulesSource {
+        let inner: FakeRulesSource
+        let kill: Kill
+
+        func rules() throws -> [LuLuRule] {
+            kill.step("rules")
+            return try inner.rules()
+        }
+    }
+
+    private struct KillJournal: Journal {
+        let inner: JournalFile
+        let kill: Kill
+
+        func load() throws -> JournalState {
+            kill.step("journal read")
+            return try inner.load()
+        }
+        func save(_ journal: JournalState) throws {
+            try kill.write("journal write")
+            try inner.save(journal)
+            kill.step("journal written")
+        }
+        func stopRecord() throws -> StopRecord? { try inner.stopRecord() }
+        func saveStop(_ record: StopRecord) throws {
+            try kill.write("stop write")
+            try inner.saveStop(record)
+        }
+        func removeStop() throws { try inner.removeStop() }
+    }
+
+    private struct KillLedger: LedgerStore {
+        let inner: Ledger
+        let kill: Kill
+
+        func isOn() throws -> Bool {
+            kill.step("switch read")
+            return try inner.isOn()
+        }
+        func setOn(_ on: Bool) throws { try inner.setOn(on) }
+        func timesSwitchedOn() throws -> Int { try inner.timesSwitchedOn() }
+        func record(_ rule: LuLuRule, _ decision: Decision, at date: Date) throws -> Int64 {
+            try kill.write("ledger record")
+            let id = try inner.record(rule, decision, at: date)
+            kill.step("ledger recorded")
+            return id
+        }
+        func markApplied(_ id: Int64, savedRuleID: String?) throws {
+            try kill.write("ledger applied")
+            try inner.markApplied(id, savedRuleID: savedRuleID)
+        }
+        func entry(_ id: Int64) throws -> LedgerEntry? { try inner.entry(id) }
+        func entry(for connection: ConnectionKey) throws -> LedgerEntry? { try inner.entry(for: connection) }
+        func entries(verdict: Verdict?, limit: Int) throws -> [LedgerEntry] {
+            try inner.entries(verdict: verdict, limit: limit)
+        }
+        func history(_ id: Int64) throws -> [LedgerHistory] { try inner.history(id) }
+        func ownerChoices() throws -> [OwnerChoice] {
+            kill.step("owner decisions")
+            return try inner.ownerChoices()
+        }
+        func coralRuleIDs() throws -> Set<String> {
+            kill.step("own rules")
+            return try inner.coralRuleIDs()
+        }
+        func addCoralRule(_ ruleID: String, entry: Int64?, at date: Date) throws {
+            try kill.write("own rule")
+            try inner.addCoralRule(ruleID, entry: entry, at: date)
+        }
+        func removeOwnerDecision(_ id: Int64) throws { try inner.removeOwnerDecision(id) }
+        func revision() throws -> Int64 { try inner.revision() }
+        func withPressLock<Value>(_ body: (LockedLedger) throws -> Value) throws -> Value? {
+            kill.step("press lock")
+            return try inner.withPressLock(body)
+        }
+    }
+
+    private func pressOnFiles(
+        _ h: Harness, _ paths: CoralPaths, _ kill: Kill, operation: String
+    ) throws -> Press {
+        let policyFile = h.policyFile
+        return Press(
+            windows: KillWindows(inner: h.windows, kill: kill),
+            verifier: KillVerifier(inner: h.verifierHook, kill: kill),
+            rules: KillRules(inner: h.rules, kill: kill),
+            ledger: KillLedger(inner: try Ledger(paths.database), kill: kill),
+            journal: KillJournal(inner: JournalFile(paths: paths), kill: kill),
+            session: h.session, clock: h.clock, wall: h.clock.wall,
+            policyData: { policyFile.value }, policyHome: "/invented/home",
+            lockFile: h.lockFile, makeOperation: { operation }, pid: 999)
+    }
+
+    private func killedPress(at step: Int) async throws -> [String] {
+        let h = Harness()
+        let folder = try TemporaryFolder()
+        let paths = CoralPaths(home: folder.url)
+        try Ledger(paths.database).setOn(true)
+        let snapshot = h.ready()
+        h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule()) }
+        let kill = Kill(at: step)
+        let report = await (try pressOnFiles(h, paths, kill, operation: "op-killed")).press(h.allow(snapshot))
+        if step == 0 { #expect(report.result == .confirmed(savedRuleID: "saved-1")) }
+        guard step > 0 else { return kill.steps.value }
+        let name = kill.steps.value[step - 1]
+        let at: Comment = "killed at step \(step), \(name)"
+
+        // A new process over the same files.
+        let journal = JournalFile(paths: paths)
+        let left = try journal.load()
+        let pressed = h.presses.count
+        #expect(pressed <= 1, at)
+        let next = try pressOnFiles(h, paths, Kill(at: 0), operation: "op-next")
+        let recovery = next.recover()
+        let ledger = try Ledger(paths.database)
+        #expect(recovery.failure == nil && recovery.damaged == nil, at)
+        #expect(try journal.load().intent == nil, at)
+        if pressed == 1 {
+            #expect(recovery.completed.map(\.operation) == ["op-killed"], at)
+            #expect(recovery.stopReason == nil, at)
+            #expect(try ledger.entries(verdict: nil, limit: 9).map(\.applied) == [true], at)
+            return kill.steps.value
+        }
+        #expect(recovery.completed.isEmpty, at)
+        #expect(try ledger.entries(verdict: nil, limit: 9).allSatisfy { !$0.applied }, at)
+        // The window as the dead process left it.
+        guard case .reading(.full(let shown)) = h.windowsFake.read(snapshot.id.window) else {
+            Issue.record("the unpressed window is gone")
+            return kill.steps.value
+        }
+        h.windows.afterPress = { [weak h] in h?.showSavedRule(h!.savedRule()) }
+        if left.intent != nil {
+            // Written down and not provably sent: Coral stops and this alert stays marked.
+            #expect(try journal.stopRecord()?.reason == recovery.stopReason, at)
+            #expect(recovery.stopReason != nil, at)
+            #expect(recovery.state.pressed.count == 1, at)
+            _ = await next.press(h.allow(shown))
+            #expect(h.presses.isEmpty, at)
+        } else {
+            #expect(recovery.stopReason == nil && recovery.state.pressed.isEmpty, at)
+            let again = await next.press(h.allow(shown))
+            #expect(again.result == .confirmed(savedRuleID: "saved-1"), at)
+            #expect(h.presses.count == 1, at)
+        }
+        return kill.steps.value
+    }
+
+    @Test("P33: killed at any step, a new Press on the same files never presses twice")
+    func killedAtEveryStep() async throws {
+        let steps = try await killedPress(at: 0)
+        for expected in [
+            "LuLu check", "permission", "journal read", "program check", "window read", "scope",
+            "duration", "second program check", "ledger record", "ledger recorded", "journal write",
+            "journal written", "press lock", "button", "button pressed",
+        ] {
+            #expect(steps.contains(expected), "\(expected) is not reached")
+        }
+        for step in 1...steps.count { _ = try await killedPress(at: step) }
+    }
+
+    @Test(
+        "P28: the program or LuLu's rule replaced while the scope menu is open is noticed, with no press",
+        arguments: ["program file", "rule"])
+    func replacedWhileScopeMenuOpen(what: String) async {
+        let h = Harness()
+        let snapshot = h.ready()
+        h.windows.beforeSelectScope = { [weak h] in
+            guard let h else { return }
+            if what == "rule" {
+                h.rules.state.update { $0 = [h.savedRule("owner-now", action: .block)] }
+            } else {
+                h.verifier.state.update { _ = $0.changed.insert(4242) }
+            }
+        }
+        let report = await h.press.press(h.allow(snapshot))
+        if what == "rule" {
+            guard case .ownerRule = abort(report) else {
+                Issue.record("expected ownerRule, got \(String(describing: abort(report)))")
+                return
+            }
+        } else {
+            #expect(abort(report) == .changed("the program changed"))
+        }
+        #expect(h.presses.isEmpty)
+        #expect(journalIsClean(h))
     }
 }

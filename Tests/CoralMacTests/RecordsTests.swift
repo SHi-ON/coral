@@ -37,6 +37,17 @@ import Testing
         #expect((record.duration == nil) == (verdict != .allow && verdict != .block))
     }
 
+    @Test("a rule the press caused is logged beside the rule that confirmed it")
+    func causedRule() {
+        let line = LogRecord(
+            AlertRecord(
+                alert: Self.alert, name: "tool", endpoint: "example.com", outcome: .pressed(.allow),
+                decision: Self.decision, savedRuleID: "rule-2", causedRuleID: "rule-2"),
+            at: Self.date)
+        #expect(line.ruleUUID == "rule-2" && line.savedRuleUUID == "rule-2")
+        #expect(Self.record(.pressed(.allow)).ruleUUID == nil)
+    }
+
     @Test func unprovenCloseOfAnEndedProgramNamesItsSource() {
         #expect(Self.record(.unconfirmed("window stayed"), decision: nil).source == .programEnded)
     }
