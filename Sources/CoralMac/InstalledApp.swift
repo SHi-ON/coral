@@ -52,9 +52,12 @@ public struct InstalledApp: Equatable, Sendable {
         app: URL?, dataDirectory: URL?, running: InstalledApp?, home: URL
     ) -> InstallLayout {
         let target = app ?? running?.app ?? InstallLayout.final(home: home).app
+        // An interrupted swap may have left the app only as its backup.
+        let installed =
+            InstalledApp(bundle: target) ?? InstalledApp(bundle: InstallLayout(app: target).backupApp)
         return InstallLayout(
             app: target,
-            dataDirectory: dataDirectory ?? InstalledApp(bundle: target)?.dataDirectory,
+            dataDirectory: dataDirectory ?? installed?.dataDirectory,
             makeLink: target.lastPathComponent == "Coral.app")
     }
 

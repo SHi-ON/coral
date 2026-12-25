@@ -14,16 +14,16 @@ public struct InstallError: Error, Equatable, CustomStringConvertible {
 /// Install writes the starter policy only when none exists (create-new, never
 /// overwrite), reads the switch from the ledger and then leaves it alone:
 /// nothing here calls `setOn`, so the switch survives an update unchanged and
-/// a fresh installation, whose ledger has no switch row yet, is off. The
-/// bundle is built and checked beside the app in use and swapped by rename,
-/// with the job unregistered at the last point before the swap and registered
-/// again from the installed app afterwards. The ledger, the stop file and
-/// the press journal in the data folder are never touched: a press that is
-/// outstanding while the job comes and goes finishes or is covered by the
-/// journal the new listener works off at startup. With no codesigning
-/// certificate the bundle is signed ad hoc and the run says so; refusing to
-/// act with an ad hoc signature is the listener's gate, not install's, and
-/// install never turns the switch on to get around it.
+/// a fresh installation, whose ledger has no switch row yet, is off. A swap an
+/// earlier run broke off is finished first. The bundle is built beside the app
+/// in use, refused if it would not keep that app's access, and swapped by
+/// rename, with the job unregistered at the last point before the swap and
+/// registered again from the installed app afterwards. The ledger, the stop
+/// file and the press journal in the data folder are never touched: a press
+/// that is outstanding while the job comes and goes finishes or is covered by
+/// the journal the new listener works off at startup. An ad hoc signature is
+/// announced; refusing to act with one is the listener's gate, not install's,
+/// and install never turns the switch on to get around it.
 public struct CoralInstaller: Sendable {
     public let layout: InstallLayout
     public let home: URL
@@ -63,9 +63,10 @@ public struct CoralInstaller: Sendable {
     /// Installs or updates this layout. Returns one line per fact, for the
     /// command to print.
     public func install() throws -> [String] {
-        // Refused before anything changes.
+        var lines = try finishInterruptedSwap()
+        // Refused before anything else changes.
         if layout.makeLink { try checkLinkPlace() }
-        var lines = try writeDefaultPolicyIfMissing()
+        lines += try writeDefaultPolicyIfMissing()
 
         let ledgerExisted = FileManager.default.fileExists(
             atPath: paths.database.path(percentEncoded: false))
@@ -76,7 +77,7 @@ public struct CoralInstaller: Sendable {
 
         if identity.isAdHoc {
             lines.append(
-                "warning: no codesigning certificate found, so this build is signed ad hoc: "
+                "warning: no Apple Development certificate found, so this build is signed ad hoc: "
                     + "development only, and Coral refuses to act with an ad hoc signature")
         }
 
@@ -120,6 +121,21 @@ public struct CoralInstaller: Sendable {
 
         lines.append(switchLine)
         return lines
+    }
+
+    /// Recovers a swap an earlier run broke off and registers the job of the app that is there
+    /// again, so that a later refusal does not leave it without its listener.
+    public func finishInterruptedSwap() throws -> [String] {
+        let bundles = AppBundleInstaller(layout: layout, signer: signer)
+        guard bundles.isInterrupted else { return [] }
+        try bundles.recover()
+        guard InstalledApp(bundle: layout.app) != nil else { return [] }
+        let recovered = "an earlier update had been interrupted; recovered the app"
+        do {
+            return [recovered, registrationLine(try service.register())]
+        } catch {
+            return [recovered, "note: its job could not be registered again: \(error)"]
+        }
     }
 
     /// An install that failed with something to tell: what went wrong, then what had been done.

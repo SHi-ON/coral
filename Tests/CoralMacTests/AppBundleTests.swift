@@ -13,6 +13,9 @@ private final class FakeSigner: AppBundleSigning, Sendable {
         var requirements: [String?] = []
         var failSign = false
         var failVerifyAtPaths: Set<String> = []
+        /// What is read from a bundle, by path; a path that is not listed cannot be read.
+        var signatures: [String: BundleSignature] = [:]
+        var unreadable = false
     }
 
     let state = Locked(State())
@@ -34,6 +37,14 @@ private final class FakeSigner: AppBundleSigning, Sendable {
         }
         state.update { $0.verified.append(bundle.path()) }
     }
+
+    func signature(of bundle: URL) throws -> BundleSignature {
+        if let signature = state.value.signatures[bundle.path()] { return signature }
+        if state.value.unreadable { throw AppBundleError("fake unreadable signature") }
+        return BundleSignature(isAdHoc: identity.isAdHoc, teamID: nil, requirement: "r")
+    }
+
+    func bundle(_ bundle: URL, satisfies requirement: String) throws -> Bool { true }
 }
 
 private struct Crash: Error {}
@@ -177,9 +188,95 @@ private struct Crash: Error {}
                  1 valid identities found
             """
         let parsed = SigningIdentity.parseFindIdentityOutput(output)
-        #expect(parsed?.fingerprint == "0123456789ABCDEF0123456789ABCDEF01234567")
-        #expect(parsed?.name == "Apple Development: Example Person (PERSON0001)")
-        #expect(SigningIdentity.parseFindIdentityOutput("     0 valid identities found") == nil)
+        #expect(parsed.map(\.fingerprint) == ["0123456789ABCDEF0123456789ABCDEF01234567"])
+        #expect(parsed.map(\.name) == ["Apple Development: Example Person (PERSON0001)"])
+        #expect(SigningIdentity.parseFindIdentityOutput("     0 valid identities found").isEmpty)
+    }
+
+    private func candidate(_ digit: String, _ team: String, expires: TimeInterval) -> SigningCandidate {
+        SigningCandidate(
+            fingerprint: String(repeating: digit, count: 40), teamID: team,
+            expires: Date(timeIntervalSince1970: expires))
+    }
+
+    private func chosen(_ digit: String, _ team: String) -> SigningIdentity {
+        .developer(identity: String(repeating: digit, count: 40), teamID: team)
+    }
+
+    @Test("C14.26: the installed team is kept, its newest certificate first, whatever the order")
+    func installedTeamKept() throws {
+        let candidates = [
+            candidate("A", "TESTTEAM002", expires: 900), candidate("B", "TESTTEAM001", expires: 100),
+            candidate("D", "TESTTEAM001", expires: 200), candidate("C", "TESTTEAM001", expires: 200),
+        ]
+        for order in [candidates, candidates.reversed()] {
+            let identity = try SigningIdentity.choose(
+                among: order, requested: nil, installedTeam: "TESTTEAM001")
+            #expect(identity == chosen("C", "TESTTEAM001"))
+        }
+        let named = try SigningIdentity.choose(
+            among: candidates, requested: String(repeating: "b", count: 40), installedTeam: "TESTTEAM001")
+        #expect(named == chosen("B", "TESTTEAM001"))
+    }
+
+    @Test("C14.26: a first install takes the only team, and asks when there are several")
+    func firstInstall() throws {
+        let one = [candidate("A", "TESTTEAM001", expires: 100), candidate("B", "TESTTEAM001", expires: 200)]
+        #expect(
+            try SigningIdentity.choose(among: one, requested: nil, installedTeam: nil)
+                == chosen("B", "TESTTEAM001"))
+        #expect(try SigningIdentity.choose(among: [], requested: nil, installedTeam: nil) == .adHoc)
+
+        let two = one + [candidate("C", "TESTTEAM002", expires: 300)]
+        let error = #expect(throws: AppBundleError.self) {
+            try SigningIdentity.choose(among: two, requested: nil, installedTeam: nil)
+        }
+        #expect(error?.description.contains("--signing-identity") == true)
+        #expect(
+            try SigningIdentity.choose(
+                among: two, requested: String(repeating: "C", count: 40), installedTeam: nil)
+                == chosen("C", "TESTTEAM002"))
+    }
+
+    @Test(
+        "C14.26: an unknown fingerprint, another team and no certificate of the installed team are refused",
+        arguments: [
+            (String(repeating: "F", count: 40), "TESTTEAM001"),
+            (String(repeating: "B", count: 40), "TESTTEAM001"),
+            (nil, "TESTTEAM003"),
+        ] as [(String?, String)])
+    func selectionRefused(requested: String?, installedTeam: String) {
+        let candidates = [
+            candidate("A", "TESTTEAM001", expires: 100), candidate("B", "TESTTEAM002", expires: 200),
+        ]
+        #expect(throws: AppBundleError.self) {
+            try SigningIdentity.choose(
+                among: candidates, requested: requested, installedTeam: installedTeam)
+        }
+    }
+
+    @Test("The installed team is read from the app, else from the backup of an interrupted swap")
+    func installedTeam() throws {
+        let folder = try TemporaryFolder()
+        let layout = InstallLayout.final(home: folder.url)
+        let signer = FakeSigner()
+        let installer = AppBundleInstaller(layout: layout, signer: signer)
+        #expect(try installer.installedTeam() == nil)
+
+        try FileManager.default.createDirectory(at: layout.backupApp, withIntermediateDirectories: true)
+        signer.state.update {
+            $0.signatures[layout.backupApp.path()] = BundleSignature(
+                isAdHoc: false, teamID: "TESTTEAM001", requirement: "r")
+        }
+        #expect(try installer.installedTeam() == "TESTTEAM001")
+
+        try FileManager.default.createDirectory(at: layout.app, withIntermediateDirectories: true)
+        signer.state.update { $0.unreadable = true }
+        #expect(throws: AppBundleError.self) { try installer.installedTeam() }
+        signer.state.update {
+            $0.signatures[layout.app.path()] = BundleSignature(isAdHoc: true, teamID: nil, requirement: "r")
+        }
+        #expect(try installer.installedTeam() == nil)
     }
 
     @Test("The team is the certificate's organizational unit, not the id in its name")
@@ -310,6 +407,24 @@ private struct Crash: Error {}
         #expect(try binaryText(at: layout) == "next")
         #expect(!FileManager.default.fileExists(atPath: layout.stagingApp.path()))
         #expect(!FileManager.default.fileExists(atPath: layout.backupApp.path()))
+    }
+
+    @Test("The designated requirement read from a signed bundle is met by it and not by another build")
+    func realRequirement() throws {
+        let folder = try TemporaryFolder()
+        let signer = CodesignSigner(identity: .adHoc)
+        let first = InstallLayout.final(home: folder.url.appending(path: "first"))
+        let second = InstallLayout.final(home: folder.url.appending(path: "second"))
+        try AppBundleInstaller(layout: first, signer: signer)
+            .install(sourceExecutable: URL(filePath: "/usr/bin/true"))
+        try AppBundleInstaller(layout: second, signer: signer)
+            .install(sourceExecutable: URL(filePath: "/usr/bin/false"))
+
+        let signature = try signer.signature(of: first.app)
+        #expect(signature.isAdHoc)
+        #expect(try signer.bundle(first.app, satisfies: signature.requirement))
+        #expect(try !signer.bundle(second.app, satisfies: signature.requirement))
+        #expect(throws: AppBundleError.self) { try signer.signature(of: URL(filePath: "/usr/bin/true")) }
     }
 
     // Development only: an ad hoc signature. This bundle must never act; acting is refused with it.

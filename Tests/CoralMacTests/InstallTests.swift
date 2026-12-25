@@ -9,9 +9,23 @@ private final class FakeSigner: AppBundleSigning, Sendable {
     struct State: Sendable {
         var signed: [String] = []
         var verified: [String] = []
+        /// The installed app and the staged one, as read; nil cannot be read.
+        var old: BundleSignature? = FakeSigner.team("TESTTEAM001")
+        var new: BundleSignature? = FakeSigner.team("TESTTEAM001")
+        var unmet: Set<String> = []
     }
 
     let state = Locked(State())
+
+    static let adHoc = BundleSignature(isAdHoc: true, teamID: nil, requirement: "cdhash")
+
+    static func team(_ id: String) -> BundleSignature {
+        BundleSignature(isAdHoc: false, teamID: id, requirement: "team \(id)")
+    }
+
+    private static func isStaged(_ bundle: URL) -> Bool {
+        bundle.lastPathComponent.contains("coral-staging")
+    }
 
     func sign(bundle: URL) throws {
         state.update { $0.signed.append(bundle.path()) }
@@ -19,6 +33,18 @@ private final class FakeSigner: AppBundleSigning, Sendable {
 
     func verifyStrict(bundle: URL) throws {
         state.update { $0.verified.append(bundle.path()) }
+    }
+
+    func signature(of bundle: URL) throws -> BundleSignature {
+        let value = state.value
+        guard let signature = Self.isStaged(bundle) ? value.new : value.old else {
+            throw AppBundleError("fake unreadable signature")
+        }
+        return signature
+    }
+
+    func bundle(_ bundle: URL, satisfies requirement: String) throws -> Bool {
+        !state.value.unmet.contains(Self.isStaged(bundle) ? "new" : "old")
     }
 }
 
@@ -110,6 +136,7 @@ private struct Crash: Error {}
         layout: InstallLayout,
         driver: FakeServiceDriver,
         identity: SigningIdentity? = nil,
+        signer: FakeSigner = FakeSigner(),
         source: URL,
         onStep: @escaping @Sendable (SwapStep) throws -> Void = { _ in }
     ) -> CoralInstaller {
@@ -118,7 +145,7 @@ private struct Crash: Error {}
             home: home,
             sourceExecutable: source,
             identity: identity ?? developerIdentity,
-            signer: FakeSigner(),
+            signer: signer,
             service: ListenerService(layout: layout, driver: driver),
             onStep: onStep)
     }
@@ -312,6 +339,114 @@ private struct Crash: Error {}
         _ = try next.install()
         #expect(try binaryText(at: layout) == "v3")
         #expect(try switchIsOn(home: home, layout: layout))
+    }
+
+    private enum Incompatible: CaseIterable {
+        case adHocOverSigned, otherTeam, newFailsOldRequirement, oldFailsNewRequirement, unreadableOld
+    }
+
+    @Test(
+        "C14.27: a replacement that would lose access is refused before the job is touched",
+        arguments: Incompatible.allCases)
+    private func incompatibleRefused(_ kind: Incompatible) throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        _ = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1")
+        ).install()
+
+        let signer = FakeSigner()
+        signer.state.update {
+            switch kind {
+            case .adHocOverSigned: $0.new = FakeSigner.adHoc
+            case .otherTeam: $0.new = FakeSigner.team("TESTTEAM002")
+            case .newFailsOldRequirement: $0.unmet = ["new"]
+            case .oldFailsNewRequirement: $0.unmet = ["old"]
+            case .unreadableOld: $0.old = nil
+            }
+        }
+        let log = Locked<[String]>([])
+        let driver = FakeServiceDriver(log: log)
+        driver.state.update { $0.status = .enabled }
+        let next = makeInstaller(
+            home: home, layout: layout, driver: driver, signer: signer,
+            source: try source(in: folder, content: "v2"))
+
+        let error = #expect(throws: AppBundleError.self) { try next.install() }
+
+        #expect(error?.description.contains("was not replaced") == true)
+        #expect(log.value.isEmpty)
+        #expect(try binaryText(at: layout) == "v1")
+        #expect(!FileManager.default.fileExists(atPath: layout.stagingApp.path()))
+        #expect(!FileManager.default.fileExists(atPath: layout.backupApp.path()))
+    }
+
+    @Test("An ad hoc development copy is replaced by a signed one")
+    func adHocReplaced() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        let signer = FakeSigner()
+        signer.state.update {
+            $0.old = FakeSigner.adHoc
+            $0.unmet = ["new", "old"]
+        }
+        for content in ["dev", "signed"] {
+            _ = try makeInstaller(
+                home: home, layout: layout, driver: FakeServiceDriver(), signer: signer,
+                source: try source(in: folder, content: content)
+            ).install()
+        }
+        #expect(try binaryText(at: layout) == "signed")
+    }
+
+    @Test(
+        "C14.27: an interrupted update gets its job back even when the next one is refused",
+        arguments: [SwapStep.stagingReady, .oldMovedAside, .newMovedIn])
+    func refusalAfterInterruption(_ step: SwapStep) throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        _ = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1")
+        ).install()
+        let crashed = makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v2"),
+            onStep: { if $0 == step { throw Crash() } })
+        #expect(throws: Crash.self) { try crashed.install() }
+
+        let signer = FakeSigner()
+        signer.state.update { $0.new = FakeSigner.team("TESTTEAM002") }
+        let driver = FakeServiceDriver()
+        let next = makeInstaller(
+            home: home, layout: layout, driver: driver, signer: signer,
+            source: try source(in: folder, content: "v3"))
+
+        #expect(throws: AppBundleError.self) { try next.install() }
+
+        #expect(driver.state.value.status == .enabled)
+        #expect(try binaryText(at: layout) == (step == .newMovedIn ? "v2" : "v1"))
+    }
+
+    @Test("An app set aside by an interrupted swap still names its data folder")
+    func backupNamesDataFolder() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let data = home.appending(path: "other-data")
+        let layout = InstallLayout(app: InstallLayout.final(home: home).app, dataDirectory: data)
+        _ = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1")
+        ).install()
+        try FileManager.default.moveItem(at: layout.app, to: layout.backupApp)
+
+        let found = InstalledApp.layoutToInstall(app: nil, dataDirectory: nil, running: nil, home: home)
+
+        #expect(found.dataDirectory?.path() == data.path())
     }
 
     @Test("C14.29: a second installation under another name touches neither the first job nor its data")

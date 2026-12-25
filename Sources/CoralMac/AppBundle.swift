@@ -117,17 +117,60 @@ public enum SigningIdentity: Equatable, Sendable {
     /// The designated requirement signing writes into the signature.
     public var requirement: String? { requirementExpression.map { "designated => " + $0 } }
 
-    /// The first codesigning identity in `security find-identity` output: the SHA-1 of its
-    /// certificate and its name.
-    public static func parseFindIdentityOutput(_ output: String) -> (fingerprint: String, name: String)? {
-        for line in output.split(separator: "\n") {
+    /// Every identity in `security find-identity` output: the SHA-1 of its certificate and its name.
+    public static func parseFindIdentityOutput(_ output: String) -> [(fingerprint: String, name: String)] {
+        output.split(separator: "\n").compactMap { line in
             guard let open = line.firstIndex(of: "\""), let close = line.lastIndex(of: "\""), open < close,
                 let fingerprint = line[..<open].split(separator: " ").last,
                 fingerprint.count == 40, fingerprint.allSatisfy(\.isHexDigit)
-            else { continue }
+            else { return nil }
             return (String(fingerprint), String(line[line.index(after: open)..<close]))
         }
-        return nil
+    }
+
+    /// The identity to sign with. A signed installation keeps its team, because macOS holds the
+    /// permission to it; a first installation with several teams needs `requested`. Ad hoc only
+    /// when nothing signed is installed and there is no candidate.
+    public static func choose(
+        among candidates: [SigningCandidate], requested: String?, installedTeam: String?
+    ) throws -> SigningIdentity {
+        let listHint = "`security find-identity -v -p codesigning` lists them"
+        if let requested {
+            guard
+                let chosen = candidates.first(where: {
+                    $0.fingerprint.caseInsensitiveCompare(requested) == .orderedSame
+                })
+            else {
+                throw AppBundleError(
+                    "--signing-identity names no valid Apple Development identity; \(listHint)")
+            }
+            if let installedTeam, chosen.teamID != installedTeam {
+                throw AppBundleError(
+                    "--signing-identity is of team \(chosen.teamID), but the installed app is signed by "
+                        + "team \(installedTeam); macOS would no longer grant it access")
+            }
+            return .developer(identity: chosen.fingerprint, teamID: chosen.teamID)
+        }
+        let eligible = candidates.filter { installedTeam == nil || $0.teamID == installedTeam }
+        let best = eligible.min {
+            ($1.expires, $0.fingerprint) < ($0.expires, $1.fingerprint)
+        }
+        guard let best else {
+            guard let installedTeam else { return .adHoc }
+            throw AppBundleError(
+                "the installed app is signed by team \(installedTeam), and there is no valid Apple "
+                    + "Development identity of that team; renew or create the certificate and install again")
+        }
+        guard eligible.allSatisfy({ $0.teamID == best.teamID }) else {
+            let listed = eligible.map { "\($0.fingerprint) team \($0.teamID)" }
+            throw AppBundleError(
+                ([
+                    "there are Apple Development identities of several teams; "
+                        + "choose one with --signing-identity <fingerprint>"
+                ] + listed)
+                .joined(separator: "\n"))
+        }
+        return .developer(identity: best.fingerprint, teamID: best.teamID)
     }
 
     /// The team of a signing certificate: its organizational unit, which is what
@@ -160,26 +203,63 @@ public enum SigningIdentity: Equatable, Sendable {
         return certificates
     }
 
-    /// Ad hoc only when there is no certificate at all; one that cannot be read is an error. The
-    /// identity carries the certificate's fingerprint, so `codesign` uses exactly the
-    /// certificate the team was read from.
-    public static func discoverDeveloperIdentity() throws -> SigningIdentity {
+    /// The valid Apple Development identities, each with the team its certificate names. One that
+    /// cannot be read is an error: leaving it out could silently choose another team.
+    public static func developmentCandidates() throws -> [SigningCandidate] {
         let output = try runCodeTool("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"])
-        guard let parsed = parseFindIdentityOutput(output) else { return .adHoc }
-        let certificate = try keychainCertificates().first { certificate in
-            Insecure.SHA1.hash(data: SecCertificateCopyData(certificate) as Data)
-                .map { String(format: "%02X", $0) }.joined() == parsed.fingerprint.uppercased()
+        let listed = parseFindIdentityOutput(output).filter { $0.name.hasPrefix("Apple Development:") }
+        guard !listed.isEmpty else { return [] }
+        var certificates: [String: SecCertificate] = [:]
+        for certificate in try keychainCertificates() {
+            let digest = Insecure.SHA1.hash(data: SecCertificateCopyData(certificate) as Data)
+            certificates[digest.map { String(format: "%02X", $0) }.joined()] = certificate
         }
-        guard let certificate, let teamID = teamID(of: certificate) else {
-            throw AppBundleError("the certificate of \(parsed.name) names no team")
+        return try listed.map { identity in
+            let fingerprint = identity.fingerprint.uppercased()
+            guard let certificate = certificates[fingerprint], let teamID = teamID(of: certificate),
+                let expires = SecCertificateCopyNotValidAfterDate(certificate) as Date?
+            else {
+                throw AppBundleError("the certificate of \(identity.name) cannot be read or names no team")
+            }
+            return SigningCandidate(fingerprint: fingerprint, teamID: teamID, expires: expires)
         }
-        return .developer(identity: parsed.fingerprint, teamID: teamID)
+    }
+}
+
+/// One valid Apple Development identity of the keychain.
+public struct SigningCandidate: Equatable, Sendable {
+    public let fingerprint: String
+    public let teamID: String
+    public let expires: Date
+
+    public init(fingerprint: String, teamID: String, expires: Date) {
+        self.fingerprint = fingerprint
+        self.teamID = teamID
+        self.expires = expires
+    }
+}
+
+/// What a verified Coral bundle's signature says.
+public struct BundleSignature: Equatable, Sendable {
+    public let isAdHoc: Bool
+    public let teamID: String?
+    /// The designated requirement: what macOS holds a permission to.
+    public let requirement: String
+
+    public init(isAdHoc: Bool, teamID: String?, requirement: String) {
+        self.isAdHoc = isAdHoc
+        self.teamID = teamID
+        self.requirement = requirement
     }
 }
 
 public protocol AppBundleSigning: Sendable {
     func sign(bundle: URL) throws
     func verifyStrict(bundle: URL) throws
+    /// The signature of an installed bundle. Throws unless it passes the strict check and is Coral's.
+    func signature(of bundle: URL) throws -> BundleSignature
+    /// Whether the bundle passes the strict check and meets `requirement`.
+    func bundle(_ bundle: URL, satisfies requirement: String) throws -> Bool
 }
 
 public struct CodesignSigner: AppBundleSigning {
@@ -210,6 +290,55 @@ public struct CodesignSigner: AppBundleSigning {
         } catch {
             throw AppBundleError("strict verification failed: \(errorMessage(error))")
         }
+    }
+
+    public func signature(of bundle: URL) throws -> BundleSignature {
+        let path = bundle.path(percentEncoded: false)
+        switch SecuritySigningChecker().staticInfo(
+            at: bundle, strict: true, requirement: nil, enumerateSlices: false)
+        {
+        case .signed(let info):
+            guard info.identifier == CoralBundle.identifier else {
+                throw AppBundleError("\(path) is not Coral: it is signed as \(info.identifier ?? "nothing")")
+            }
+            return BundleSignature(
+                isAdHoc: info.isAdHoc, teamID: info.teamIdentifier,
+                requirement: try designatedRequirement(of: bundle))
+        case .unsigned:
+            throw AppBundleError("\(path) is not signed")
+        case .incomplete:
+            throw AppBundleError("the signature of \(path) cannot be read")
+        case .failed(let status):
+            throw AppBundleError("the signature of \(path) does not verify (\(status))")
+        }
+    }
+
+    public func bundle(_ bundle: URL, satisfies requirement: String) throws -> Bool {
+        let result = SecuritySigningChecker().staticInfo(
+            at: bundle, strict: true, requirement: requirement, enumerateSlices: false)
+        switch result {
+        case .signed: return true
+        case .failed(errSecCSReqFailed), .unsigned: return false
+        case .failed(let status):
+            throw AppBundleError(
+                "checking \(bundle.path(percentEncoded: false)) against a requirement failed (\(status))")
+        case .incomplete:
+            throw AppBundleError("the signature of \(bundle.path(percentEncoded: false)) cannot be read")
+        }
+    }
+
+    private func designatedRequirement(of bundle: URL) throws -> String {
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        var text: CFString?
+        guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess, let code,
+            SecCodeCopyDesignatedRequirement(code, [], &requirement) == errSecSuccess, let requirement,
+            SecRequirementCopyString(requirement, [], &text) == errSecSuccess, let text
+        else {
+            throw AppBundleError(
+                "the designated requirement of \(bundle.path(percentEncoded: false)) cannot be read")
+        }
+        return text as String
     }
 }
 
@@ -248,9 +377,10 @@ public enum SwapStep: String, Sendable, Equatable {
     case stagingReady, oldMovedAside, newMovedIn, installedVerified
 }
 
-/// Builds a signed bundle beside the app in use, checks it, then swaps by rename. A failure
-/// before the swap leaves the old app and its job untouched; `beforeSwap` runs at that last
-/// point, where the caller unregisters the job. An interrupted swap is recovered at the next run.
+/// Builds a signed bundle beside the app in use, checks it and that it may replace that app,
+/// then swaps by rename. A failure or refusal before the swap leaves the old app and its job
+/// untouched; `beforeSwap` runs at that last point, where the caller unregisters the job. An
+/// interrupted swap is recovered at the next run.
 public struct AppBundleInstaller: Sendable {
     public let layout: InstallLayout
     public let signer: any AppBundleSigning
@@ -264,6 +394,18 @@ public struct AppBundleInstaller: Sendable {
     public var stagingApp: URL { layout.stagingApp }
     public var backupApp: URL { layout.backupApp }
 
+    /// The team of the signed app in use, or of the one an interrupted swap set aside. Nil when
+    /// nothing is installed or it is an ad hoc development copy.
+    public func installedTeam() throws -> String? {
+        guard let installed = [layout.app, backupApp].first(where: fileExists) else { return nil }
+        let signature = try signer.signature(of: installed)
+        guard !signature.isAdHoc else { return nil }
+        guard let team = signature.teamID else {
+            throw AppBundleError("\(installed.path(percentEncoded: false)) is signed but names no team")
+        }
+        return team
+    }
+
     public func install(
         sourceExecutable: URL,
         beforeSwap: @escaping @Sendable () throws -> Void = {},
@@ -271,6 +413,12 @@ public struct AppBundleInstaller: Sendable {
     ) throws {
         try recover()
         try buildStaging(sourceExecutable: sourceExecutable)
+        do {
+            if fileExists(layout.app) { try checkReplacement() }
+        } catch {
+            try? FileManager.default.removeItem(at: stagingApp)
+            throw error
+        }
         try onStep(.stagingReady)
         do {
             try beforeSwap()
@@ -305,6 +453,33 @@ public struct AppBundleInstaller: Sendable {
 
         if fileExists(backup) { try FileManager.default.removeItem(at: backup) }
     }
+
+    /// Throws unless the staged bundle keeps what the installed app was granted: the same team,
+    /// and each meeting the other's designated requirement, so the old one can also come back.
+    /// An ad hoc development copy has nothing to keep.
+    private func checkReplacement() throws {
+        do {
+            let old = try signer.signature(of: app)
+            let new = try signer.signature(of: stagingApp)
+            if old.isAdHoc { return }
+            if new.isAdHoc { throw AppBundleError("the new build would be signed ad hoc") }
+            guard new.teamID == old.teamID else {
+                throw AppBundleError("the new build is signed by another team")
+            }
+            guard try signer.bundle(stagingApp, satisfies: old.requirement),
+                try signer.bundle(app, satisfies: new.requirement)
+            else {
+                throw AppBundleError("the old and the new app do not meet each other's signing requirement")
+            }
+        } catch let error as AppBundleError {
+            throw AppBundleError(
+                "\(app.path(percentEncoded: false)) was not replaced: \(error). To replace it anyway, "
+                    + "back it up, run `coral uninstall`, move it away and install again")
+        }
+    }
+
+    /// Whether a swap was broken off and left a bundle beside the app.
+    public var isInterrupted: Bool { fileExists(backupApp) || fileExists(stagingApp) }
 
     /// Finishes an interrupted swap: the old app comes back when the new one never landed, the
     /// backup goes when it did, and a half-built staging bundle never survives.

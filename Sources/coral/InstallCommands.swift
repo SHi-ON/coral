@@ -28,6 +28,14 @@ struct InstallCommand: ParsableCommand {
         help: "Do not link ~/.local/bin/coral to the installed binary; only Coral.app is ever linked.")
     var noLink = false
 
+    @Option(
+        name: .customLong("signing-identity"),
+        help: ArgumentHelp(
+            "Fingerprint of the Apple Development identity to sign with, as `security find-identity "
+                + "-v -p codesigning` lists it. Needed only on a first install with several teams.",
+            valueName: "fingerprint"))
+    var signingIdentity: String?
+
     func run() throws {
         let home = try CommandSupport.homeURL()
         var layout = InstalledApp.layoutToInstall(
@@ -35,8 +43,15 @@ struct InstallCommand: ParsableCommand {
         if noLink {
             layout = InstallLayout(app: layout.app, dataDirectory: layout.dataDirectory, makeLink: false)
         }
-        let installer = makeInstaller(
-            layout, home: home, identity: try SigningIdentity.discoverDeveloperIdentity())
+        // Before the identity is chosen: a refusal there must not leave a broken-off update as it is.
+        for line in try makeInstaller(layout, home: home, identity: .adHoc).finishInterruptedSwap() {
+            print(line)
+        }
+        let installed = AppBundleInstaller(layout: layout, signer: CodesignSigner(identity: .adHoc))
+        let identity = try SigningIdentity.choose(
+            among: SigningIdentity.developmentCandidates(), requested: signingIdentity,
+            installedTeam: installed.installedTeam())
+        let installer = makeInstaller(layout, home: home, identity: identity)
         for line in try installer.install() { print(line) }
     }
 }
