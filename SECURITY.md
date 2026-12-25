@@ -7,11 +7,11 @@ rules it is built on.
 
 ## Reporting a vulnerability
 
-Report privately. Use GitHub's private vulnerability reporting: on the repository,
-open the **Security** tab and choose **Report a vulnerability**. Do not open a
-public issue for a security problem, and do not attach secrets or credentials.
+Open an issue that only asks for a private contact for a security problem. Put no
+details of the problem in it, neither what it is nor how to reproduce it. Send the
+details once you have that contact, and do not attach secrets or credentials.
 
-Include what you can: the output of `coral --version`, your macOS version, the
+Include what you can in the private report: the output of `coral --version`, your macOS version, the
 steps to reproduce, and what you expected Coral to do. If an alert is involved,
 the `coral log` and `coral status` output for it helps. Leave out anything you
 would not want read back to you.

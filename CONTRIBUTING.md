@@ -1,7 +1,8 @@
 # Contributing
 
-Bug reports and small, focused pull requests are welcome. Report security problems
-privately, as [SECURITY.md](SECURITY.md) describes, never in a public issue.
+Bug reports and small, focused pull requests are welcome. For a security problem,
+open an issue that only asks for a private contact, as [SECURITY.md](SECURITY.md)
+describes, and keep every detail of the problem out of public issues.
 
 Before changing behavior, read [AGENTS.md](AGENTS.md): it has the build and test
 commands, the layout, and the safety rules every change has to keep. Behavior is

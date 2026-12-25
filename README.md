@@ -373,7 +373,7 @@ is moved aside to `coral.older`; any other program is left alone and `install` s
 
 ## Reporting problems and security issues
 
-See [SECURITY.md](SECURITY.md) for private reporting. Notable open alerts and reasons
+[SECURITY.md](SECURITY.md) says how to report a security problem privately. Notable open alerts and reasons
 are shown by `coral status`; recorded decisions are shown by `coral log`.
 
 ## No affiliation, no warranty
