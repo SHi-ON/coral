@@ -174,6 +174,10 @@ import Testing
         var hanging = WatchdogCore()
         let hangingClock = FakeClock()
         _ = hanging.tick(sample(hangingClock, progress: 7))
+        // One abandoned reading is not yet an exit: the condition must sustain.
+        #expect(
+            hanging.tick(sample(hangingClock, progress: 7, busy: 4, abandoned: 4)) == .none)
+        hangingClock.advance(by: .seconds(5))
         let action = hanging.tick(
             sample(hangingClock, progress: 7, busy: 4, abandoned: 4))
         guard case .prepareExit(let prepared) = action else {
@@ -185,6 +189,25 @@ import Testing
         let confirmed = hanging.finishPreparation(
             sample(hangingClock, progress: 7, busy: 4, abandoned: 4))
         #expect(confirmed == .exit(prepared))
+    }
+
+    @Test("S6: abandoned threads that clear within the sustain window start the count over")
+    func abandonedClearingResetsSustain() {
+        var core = WatchdogCore()
+        let clock = FakeClock()
+        _ = core.tick(sample(clock, progress: 7))
+        #expect(core.tick(sample(clock, progress: 7, busy: 4, abandoned: 4)) == .none)
+        clock.advance(by: .seconds(5))
+        // The slow checks finish: no exit, and the sustain clock resets.
+        #expect(core.tick(sample(clock, progress: 8, busy: 2, abandoned: 2)) == .none)
+        clock.advance(by: .seconds(5))
+        #expect(core.tick(sample(clock, progress: 8, busy: 4, abandoned: 4)) == .none)
+        clock.advance(by: .seconds(5))
+        guard case .prepareExit = core.tick(sample(clock, progress: 8, busy: 4, abandoned: 4))
+        else {
+            Issue.record("expected preparation after a fresh sustained window")
+            return
+        }
     }
 
     @Test("L05 memory footprint above 1 GiB exits; exactly 1 GiB does not")

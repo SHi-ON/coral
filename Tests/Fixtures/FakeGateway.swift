@@ -155,6 +155,12 @@ default:
     break
 }
 
+// The banner of a gateway that is ready. A test holds it back to make the start slow.
+while FileManager.default.fileExists(atPath: homeFile("hold-banner")) {
+    Thread.sleep(forTimeInterval: 0.005)
+}
+writeLine(#"{"ready":true,"version":"0.0.0"}"#)
+
 var count = 0
 var firstID: String?
 var buffered: [(id: String, host: String)] = []

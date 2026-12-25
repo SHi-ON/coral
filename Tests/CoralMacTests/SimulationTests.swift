@@ -5,7 +5,7 @@ import Testing
 
 @testable import CoralMac
 
-/// Item 4.8 (docs/test-cases-live.md E): 200 fixed seeds of fault injection over the finished
+/// The simulation of docs/test-cases-live.md E: 200 fixed seeds of fault injection over the finished
 /// AlertBook, Press, Decide, journal and ledger seams. The book is driven event by event exactly
 /// as the listener drives it (same pollExternal, same effect execution), but synchronously: a
 /// verify, judge or lookup answer is computed when the book asks and delivered a seeded number
@@ -85,6 +85,8 @@ private final class SimJudge: Judge, @unchecked Sendable {
     }
 
     let state = Locked(State())
+
+    func prepare() async {}
 
     func judge(_ queries: [JudgeQuery]) async -> [JudgeOutcome] {
         state.update { $0.asked.append(queries) }
@@ -242,6 +244,8 @@ private final class SimDriver: WindowDriver, @unchecked Sendable {
         var activity: [UInt64: OwnerActivity] = [:]
         var unreadableUntilTick: [UInt64: Int] = [:]
         var controlsDisabled: Set<UInt64> = []
+        /// Windows whose duration control refuses every press while the faults last.
+        var controlsStuck: Set<UInt64> = []
         var emptyUntilTick = -1
         var partialUntilTick = -1
         var permittedUntilTick = -1
@@ -317,7 +321,9 @@ private final class SimDriver: WindowDriver, @unchecked Sendable {
             return .reading(
                 .collapsed(window, name: win.snapshot.name, endpoint: win.snapshot.endpoint.shown))
         }
-        return .reading(.full(win.snapshot))
+        var snapshot = win.snapshot
+        if state.controlsDisabled.contains(window.number) { snapshot.disabled = [.always, .expires] }
+        return .reading(.full(snapshot))
     }
 
     func isUnchanged(lulu: ProcessIdentity) -> Bool { state.value.lulu == lulu }
@@ -409,6 +415,9 @@ private final class SimDriver: WindowDriver, @unchecked Sendable {
             guard var win = state.windows[window.number], !win.removed else {
                 return .refused("no such window")
             }
+            if state.controlsStuck.contains(window.number) {
+                return .refused("sim duration stays refused")
+            }
             if state.controlsDisabled.contains(window.number), duration != .once {
                 return .refused("the control is disabled")
             }
@@ -434,13 +443,16 @@ private final class SimDriver: WindowDriver, @unchecked Sendable {
         }
     }
 
-    func press(_ action: RuleAction, in window: WindowToken) -> PressAttempt {
+    func press(
+        _ action: RuleAction, in window: WindowToken, unless refusal: () -> String?
+    ) -> PressAttempt {
         var problems = gateProblems("press")
         if !state.value.pressActive { problems.append("press while no press is executing") }
         let intent: PressIntent?
         do { intent = try journal.load().intent } catch { intent = nil }
         if intent == nil { problems.append("press without a journal intent") }
         recordViolations(problems, "press", window)
+        if let why = refusal() { return .changed(why) }
 
         let snapshot = state.value.windows[window.number]?.snapshot
         guard let snapshot else { return .performed(error: "no such window") }
@@ -549,6 +561,151 @@ private final class SimDriver: WindowDriver, @unchecked Sendable {
     }
 }
 
+/// The deliberate mistakes, each put between the product and the simulated world by wrapping a
+/// driver or a fake, or by handing Press another lock file. The product has no switch for any of them.
+enum SimMistake: String, CaseIterable, Sendable {
+    case lastGuardSkipped, oldIdentityReused, emptyListTakenAsGone, unconfirmedSlotFreed
+    case oldRuleAccepted, pressedTwice, userLockIgnored
+
+    /// What the run must say when the mistake is in place.
+    var caughtBy: String {
+        switch self {
+        case .lastGuardSkipped: "press while locked"
+        case .oldIdentityReused: "pressed for another process"
+        case .emptyListTakenAsGone: "finished while its window is still there"
+        case .unconfirmedSlotFreed: "unproven press did not stop Coral"
+        case .oldRuleAccepted: "no press saved or legitimately answered with"
+        case .pressedTwice: "two presses on one alert"
+        case .userLockIgnored: "another installation pressed at the same time"
+        }
+    }
+}
+
+/// Press's last guard reads a good world: from the second program check until the report, the lock,
+/// the stop file, the pointer and the driver's own last refusal say nothing.
+private final class BlindGuard: Sendable {
+    let active = Locked(false)
+}
+
+private struct SimPressWindows: WindowDriver {
+    let inner: SimDriver
+    let mistake: SimMistake?
+    let blind: BlindGuard
+
+    func isPermitted() -> Bool { inner.isPermitted() }
+    func requestPermission() {}
+    func list() -> Result<WindowList, WindowsUnavailable> { inner.list() }
+    func read(_ window: WindowToken) -> WindowRead { inner.read(window) }
+    func isUnchanged(lulu: ProcessIdentity) -> Bool { inner.isUnchanged(lulu: lulu) }
+    func ownerActivity(_ window: WindowToken) -> OwnerActivity? {
+        blind.active.value ? nil : inner.ownerActivity(window)
+    }
+    func openDetails(_ window: WindowToken) -> ControlResult { inner.openDetails(window) }
+    func selectRemoteEndpoint(_ window: WindowToken) -> ControlResult {
+        inner.selectRemoteEndpoint(window)
+    }
+    func setDuration(_ duration: RuleDuration, in window: WindowToken) -> ControlResult {
+        inner.setDuration(duration, in: window)
+    }
+    func putBack(
+        _ original: ShownDuration, ifStill ours: RuleDuration, in window: WindowToken
+    ) -> ControlResult {
+        inner.putBack(original, ifStill: ours, in: window)
+    }
+    func press(
+        _ action: RuleAction, in window: WindowToken, unless refusal: () -> String?
+    ) -> PressAttempt {
+        let attempt = inner.press(
+            action, in: window, unless: mistake == .lastGuardSkipped ? { nil } : refusal)
+        if mistake == .pressedTwice, case .performed = attempt {
+            _ = inner.press(action, in: window, unless: refusal)
+        }
+        return attempt
+    }
+}
+
+private struct SimPressSession: SessionState {
+    let inner: SimSession
+    let blind: BlindGuard
+
+    func status() -> SessionStatus { blind.active.value ? .usable : inner.status() }
+}
+
+private struct SimPressJournal: Journal {
+    let inner: JournalFile
+    let blind: BlindGuard
+
+    func load() throws -> JournalState { try inner.load() }
+    func save(_ journal: JournalState) throws { try inner.save(journal) }
+    func stopRecord() throws -> StopRecord? { blind.active.value ? nil : try inner.stopRecord() }
+    func saveStop(_ record: StopRecord) throws { try inner.saveStop(record) }
+    func removeStop() throws { try inner.removeStop() }
+}
+
+/// The rules as Press sees them: a rule saved days ago passes for one saved just now.
+private struct SimPressRules: RulesSource {
+    let inner: SimRules
+    let clock: FakeClock
+    let mistake: SimMistake?
+
+    func rules() throws -> [LuLuRule] {
+        var rules = try inner.rules()
+        if mistake == .oldRuleAccepted {
+            for index in rules.indices where rules[index].uuid == "sim-old-identical" {
+                rules[index].created = Int(clock.date.timeIntervalSince1970)
+            }
+        }
+        return rules
+    }
+}
+
+/// The program check, with the first answer for a process id kept for good when the mistake is in.
+private final class SimIdentityCache: ProgramVerifier, Sendable {
+    let inner: SimVerifier
+    let mistake: SimMistake?
+    let blind: BlindGuard
+    private let kept = Locked<[Int32: VerifiedProgram]>([:])
+
+    init(inner: SimVerifier, mistake: SimMistake?, blind: BlindGuard) {
+        self.inner = inner
+        self.mistake = mistake
+        self.blind = blind
+    }
+
+    func verify(_ request: VerificationRequest) async -> VerificationOutcome {
+        if mistake == .oldIdentityReused, let old = kept.value[request.pid] { return .verified(old) }
+        let outcome = await inner.verify(request)
+        if case .verified(let program) = outcome {
+            kept.update { $0[request.pid] = program }
+        }
+        return outcome
+    }
+
+    func isUnchanged(_ program: VerifiedProgram) -> Bool {
+        if mistake == .oldIdentityReused || blind.active.value { return true }
+        return inner.isUnchanged(program)
+    }
+
+    func hasExited(pid: Int32) -> Bool { inner.hasExited(pid: pid) }
+}
+
+/// Press's own program check, after which its last guard goes blind when the mistake is in.
+private struct SimPressVerifier: ProgramVerifier {
+    let inner: SimIdentityCache
+    let blind: BlindGuard
+    /// Runs while this press holds the user's press lock, before its last guard.
+    var duringCheck: (@Sendable () async -> Void)?
+
+    func verify(_ request: VerificationRequest) async -> VerificationOutcome {
+        await duringCheck?()
+        let outcome = await inner.verify(request)
+        if inner.mistake == .lastGuardSkipped { blind.active.update { $0 = true } }
+        return outcome
+    }
+    func isUnchanged(_ program: VerifiedProgram) -> Bool { inner.isUnchanged(program) }
+    func hasExited(pid: Int32) -> Bool { inner.hasExited(pid: pid) }
+}
+
 private enum SimKind {
     case policyAllow, policyBlock, judgeAllow, judgeBlock, judgeLeave, bareIP, noEndpoint, ended
     case identity, oldRule
@@ -588,6 +745,16 @@ private final class SimRun: @unchecked Sendable {
     let judge = SimJudge()
     let resolver = SimResolver()
     let verifier: SimVerifier
+    let checks: SimIdentityCache
+    let mistake: SimMistake?
+    /// A second installation, with its own data folder, is offered every alert while the first
+    /// one's press of it is out.
+    let twoInstallations: Bool
+    var orderOut: PressOrder?
+    var turnedAway = 0
+    let blind = BlindGuard()
+    /// Who really held the process id when this book first verified the alert.
+    var identityAtVerify: [AlertID: ProcessIdentity] = [:]
     let driver: SimDriver
     let policyBox: Locked<(Int, Data?)>
     var policyStore = PolicyStore(home: "/Users/ada")
@@ -625,6 +792,11 @@ private final class SimRun: @unchecked Sendable {
     var violationsChecked = 0
     var recoveredCompleted: [RecoveredPress] = []
     var killedOps: Set<String> = []
+    /// What the world did, so that each deliberate left can be earned from it.
+    var relaunchedPIDs: Set<Int32> = []
+    var listenerStarts = 0
+    /// Alerts a press refused for an owner rule that was in the world at that moment.
+    var ownerRefusals: Set<AlertID> = []
     /// The first identity each alert verified under in this book incarnation, and the alerts
     /// whose verified identity later changed (F12). Reset with the book on a restart.
     var verifiedIdentityByAlert: [AlertID: ProcessIdentity] = [:]
@@ -632,6 +804,10 @@ private final class SimRun: @unchecked Sendable {
 
     var specs: [SimSpec] = []
     var kindByNumber: [UInt64: SimKind] = [:]
+    /// Windows the world spec designs to be left without a press: the judge unsure
+    /// under leave, no endpoint, and the identity-change alert. Settlement asserts
+    /// every other live verified alert was performed exactly once.
+    var deliberatelyLeftNumbers: Set<UInt64> = []
     var identityPID: Int32 = 0
     var oldRuleNumber: UInt64 = 0
     var identityJudgeDelayed = false
@@ -705,8 +881,10 @@ private final class SimRun: @unchecked Sendable {
         path: "/opt/invented/devtool", name: "devtool",
         signer: .developer("Developer ID Application: Example (TEAM123456)"))
 
-    init(seed: UInt64) throws {
+    init(seed: UInt64, mistake: SimMistake? = nil, twoInstallations: Bool = false) throws {
         self.seed = seed
+        self.mistake = mistake
+        self.twoInstallations = twoInstallations || mistake == .userLockIgnored
         rng = SimRng(seed: seed)
         folder = try TemporaryFolder()
         paths = CoralPaths(home: folder.url)
@@ -716,6 +894,7 @@ private final class SimRun: @unchecked Sendable {
         journalFile = JournalFile(paths: paths)
         decisionLog = DecisionLog(url: paths.decisionLog)
         verifier = SimVerifier(session: session)
+        checks = SimIdentityCache(inner: verifier, mistake: mistake, blind: blind)
         driver = SimDriver(
             clock: clock, ledger: ledger, journal: journalFile, session: session, rules: rules,
             verifier: verifier)
@@ -765,6 +944,13 @@ private final class SimRun: @unchecked Sendable {
         identityPID = specs[0].pid
         oldRuleNumber = specs[1].number
         for spec in specs { kindByNumber[spec.number] = spec.kind }
+        deliberatelyLeftNumbers = Set(
+            specs.filter { spec in
+                switch spec.kind {
+                case .judgeLeave, .noEndpoint, .identity: return true
+                default: return false
+                }
+            }.map(\.number))
 
         let addressByHost: [String: String?] = [
             "example.com": "192.0.2.10", "blocked.example": "192.0.2.20",
@@ -833,11 +1019,19 @@ private final class SimRun: @unchecked Sendable {
     }
 
     private func makePress() -> Press {
-        Press(
-            windows: driver, verifier: verifier, rules: rules, ledger: ledger, journal: journalFile,
-            session: session, clock: clock, wall: clock.wall,
+        var verifier = SimPressVerifier(inner: checks, blind: blind)
+        if twoInstallations {
+            verifier.duringCheck = { [weak self] in await self?.pressFromOtherInstallation() }
+        }
+        return Press(
+            windows: SimPressWindows(inner: driver, mistake: mistake, blind: blind),
+            verifier: verifier,
+            rules: SimPressRules(inner: rules, clock: clock, mistake: mistake), ledger: ledger,
+            journal: SimPressJournal(inner: journalFile, blind: blind),
+            session: SimPressSession(inner: session, blind: blind), clock: clock, wall: clock.wall,
             policyData: { [weak self] in self?.policyBox.value.1 },
             policyHome: "/Users/ada",
+            lockFile: folder.url.appending(path: "press.lock"),
             makeOperation: { [opCounter] in
                 opCounter.update {
                     $0 += 1
@@ -845,6 +1039,29 @@ private final class SimRun: @unchecked Sendable {
                 }
             },
             pid: 4242)
+    }
+
+    private func pressFromOtherInstallation() async {
+        guard let order = orderOut else { return }
+        orderOut = nil
+        let paths = CoralPaths(home: folder.url.appending(path: "other"))
+        let lock = mistake == .userLockIgnored ? "other.lock" : "press.lock"
+        do {
+            let ledger = try Ledger(paths.database)
+            try ledger.setOn(true)
+            let other = Press(
+                windows: driver, verifier: checks, rules: rules, ledger: ledger,
+                journal: JournalFile(paths: paths), session: session, clock: clock, wall: clock.wall,
+                policyData: { [weak self] in self?.policyBox.value.1 }, policyHome: "/Users/ada",
+                lockFile: folder.url.appending(path: lock), pid: 4343)
+            if await other.press(order).result == .notPressed(.busy) {
+                turnedAway += 1
+            } else {
+                Issue.record("seed \(seed) tick \(tickIndex): another installation pressed at the same time")
+            }
+        } catch {
+            Issue.record("seed \(seed): the other installation could not start: \(error)")
+        }
     }
 
     private func stopReasonFromFile() -> String? {
@@ -925,8 +1142,53 @@ private final class SimRun: @unchecked Sendable {
         }
     }
 
+    /// A left that excuses an alert from being pressed must have its cause in the world.
+    private func assertLeftIsEarned(_ record: AlertRecord, _ reason: LeftReason) {
+        let earned: Bool
+        switch reason {
+        case .processChanged:
+            earned = record.snapshot.map { relaunchedPIDs.contains($0.pid) } == true
+        case .ownerRule:
+            earned = ownerRefusals.contains(record.alert)
+        case .unclearTwin:
+            // An identical alert, or this one, was pressed before a restart.
+            earned =
+                listenerStarts > 1
+                && driver.state.value.performed.contains {
+                    $0.alert.fingerprint == record.alert.fingerprint
+                }
+        case .decided, .switchedOff, .noEndpoint:
+            return
+        }
+        #expect(
+            earned,
+            "seed \(seed) tick \(tickIndex): left \(record.alert) as \(reason) without a cause in the world")
+    }
+
+    /// A permanent rule of the owner, in LuLu or in the ledger, that says the opposite of what the
+    /// press would do: an ended program is closed with Block, so an Allow covers it. A running one is
+    /// only refused by the Blocks the simulated owner saves.
+    private func ownerOppositeCovers(_ snapshot: AlertSnapshot) -> Bool {
+        let opposite: RuleAction = verifier.hasExited(pid: snapshot.pid) ? .allow : .block
+        let host = snapshot.endpoint.shown
+        let port = String(snapshot.endpoint.port)
+        let coralSaved = (try? ledger.coralRuleIDs()) ?? []
+        let inLuLu = rules.snapshot().contains {
+            !$0.disabled && $0.action == opposite && $0.expiration == nil && !coralSaved.contains($0.uuid)
+                && $0.path == snapshot.path && ($0.host == host || $0.host == "*")
+                && ($0.port == port || $0.port == "*")
+        }
+        let inLedger = ((try? ownerLedger.ownerChoices()) ?? []).contains {
+            $0.action == opposite && $0.expiration == nil && $0.path == snapshot.path && $0.host == host
+                && $0.port == port
+        }
+        return inLuLu || inLedger
+    }
+
     private func assertRecord(_ record: AlertRecord) {
         switch record.outcome {
+        case .left(let reason):
+            assertLeftIsEarned(record, reason)
         case .pressed:
             #expect(
                 performedCount(record.alert) >= 1,
@@ -954,6 +1216,16 @@ private final class SimRun: @unchecked Sendable {
                     "seed \(seed): press outcome record without a performed press (\(operation))")
             }
         case .closedBeforeAnswered:
+            identityAtVerify[record.alert] = nil
+            if let win = driver.state.value.windows[record.alert.window.number], !win.removed,
+                win.snapshot.id.window == record.alert.window,
+                record.alert.fingerprint.isEmpty
+                    || record.alert.fingerprint == win.snapshot.id.fingerprint
+            {
+                Issue.record(
+                    "seed \(seed) tick \(tickIndex): \(record.alert) finished while its window is still there"
+                )
+            }
             cbaCounts[record.alert, default: 0] += 1
             #expect(
                 cbaCounts[record.alert] == 1,
@@ -961,7 +1233,7 @@ private final class SimRun: @unchecked Sendable {
             #expect(
                 performedCount(record.alert) == 0,
                 "seed \(seed): closed_before_answered for an alert Coral pressed")
-        case .wouldPress, .left:
+        case .wouldPress:
             break
         }
     }
@@ -981,6 +1253,21 @@ private final class SimRun: @unchecked Sendable {
         effectsQueue.append(contentsOf: effects)
     }
 
+    /// The live journal intent. A journal that does not load is a failure, not an
+    /// empty journal — unless the run is already in the stopped state a damaged
+    /// journal (or an unconfirmed press) legitimately leaves behind.
+    private func journalIntent() -> PressIntent? {
+        do {
+            return try journalFile.load().intent
+        } catch {
+            if !journalDamagedMirror, cachedStopReason == nil {
+                Issue.record(
+                    "seed \(seed) tick \(tickIndex): press journal unreadable: \(error)")
+            }
+            return nil
+        }
+    }
+
     private func assertRest() {
         let violations = driver.state.value.violations
         if violations.count > violationsChecked {
@@ -988,9 +1275,7 @@ private final class SimRun: @unchecked Sendable {
                 "seed \(seed) tick \(tickIndex): \(violations[violationsChecked...].joined(separator: "; "))")
             violationsChecked = violations.count
         }
-        var intent: PressIntent?
-        do { intent = try journalFile.load().intent } catch { intent = nil }
-        if intent != nil {
+        if journalIntent() != nil {
             #expect(
                 cachedStopReason != nil,
                 "seed \(seed) tick \(tickIndex): leftover journal intent with no stop")
@@ -1021,7 +1306,12 @@ private final class SimRun: @unchecked Sendable {
     private func executeEffect(_ effect: Effect) async {
         switch effect {
         case .listWindows:
-            deliver(.windowsListed(driver.list()))
+            var listed = driver.list()
+            if mistake == .emptyListTakenAsGone, case .success(var list) = listed, list.windows.isEmpty {
+                list.alertOnScreen = false
+                listed = .success(list)
+            }
+            deliver(.windowsListed(listed))
         case .readWindow(let token):
             deliver(.windowRead(token, driver.read(token)))
         case .openDetails(let ticket, let binding):
@@ -1036,8 +1326,12 @@ private final class SimRun: @unchecked Sendable {
         case .checkProcess(let ticket, let pid):
             deliver(.processChecked(ticket, exited: verifier.hasExited(pid: pid)))
         case .verify(let ticket, let request):
-            let outcome = await verifier.verify(request)
+            let outcome = await checks.verify(request)
             if case .verified(let program) = outcome {
+                if identityAtVerify[ticket.alert] == nil {
+                    identityAtVerify[ticket.alert] =
+                        verifier.state.value.procs[request.pid]?.identity
+                }
                 if let first = verifiedIdentityByAlert[ticket.alert], first != program.process {
                     changedAlertIDs.insert(ticket.alert)
                 } else if verifiedIdentityByAlert[ticket.alert] == nil {
@@ -1082,7 +1376,7 @@ private final class SimRun: @unchecked Sendable {
             writeRecord(record)
         case .stop(let reason):
             do {
-                try await press.recordStop(reason: reason)
+                try press.recordStop(reason: reason)
                 cachedStopReason = reason
                 // The book stopped itself before emitting this effect; its stop reason is
                 // already the delivered one, so the next clear is seen as a change.
@@ -1091,27 +1385,27 @@ private final class SimRun: @unchecked Sendable {
                 Issue.record("seed \(seed): stop could not be stored: \(error)")
             }
         case .retireIntent(let operation):
-            do { try await press.retireIntent(operation: operation) } catch {
+            do { try press.retireIntent(operation: operation) } catch {
                 Issue.record("seed \(seed): intent could not be retired: \(error)")
             }
         case .forgetPressed(let mark):
-            do { try await press.forgetPressed(mark) } catch {
+            do { try press.forgetPressed(mark) } catch {
                 Issue.record("seed \(seed): pressed mark could not be forgotten: \(error)")
             }
         case .addWatch(let watch):
             activeWatches.insert(watch.operation)
-            do { try await press.addWatch(watch) } catch {
+            do { try press.addWatch(watch) } catch {
                 Issue.record("seed \(seed): watch could not be added: \(error)")
             }
             if rng.chance(40) {
                 scheduleWatchRule(path: watch.path)
             }
         case .checkWatch(let watch):
-            let result = await press.checkWatch(watch)
+            let result = press.checkWatch(watch)
             deliver(.watchChecked(operation: watch.operation, result))
         case .endWatch(let operation):
             activeWatches.remove(operation)
-            do { try await press.endWatch(operation: operation) } catch {
+            do { try press.endWatch(operation: operation) } catch {
                 Issue.record("seed \(seed): watch could not be ended: \(error)")
             }
         case .notify, .reportLuLuRestart, .note:
@@ -1300,6 +1594,7 @@ private final class SimRun: @unchecked Sendable {
         let killArmed = killEligible && killsDone < 2 && tickIndex <= 240 && rng.chance(35)
         let performedBefore = driver.state.value.performed.count
         let box = Locked<PressReport?>(nil)
+        orderOut = order
         let pressNow: Press = press
         let task: Task<PressReport, Never> = Task {
             let report = await pressNow.press(order)
@@ -1307,7 +1602,6 @@ private final class SimRun: @unchecked Sendable {
             return report
         }
         var killed = false
-        var spins = 0
         while box.value == nil {
             if killArmed, driver.state.value.performed.count > performedBefore {
                 task.cancel()
@@ -1316,26 +1610,13 @@ private final class SimRun: @unchecked Sendable {
             }
             // Advance the confirmation clock only once the press has landed: before that,
             // moving fake time would stretch the wall-clock gap between the journal intent
-            // and the saved rule that the expiry tolerance is measured against.
+            // and the saved rule that the expiry tolerance is measured against. Before the
+            // press lands there is no bound on the wait: Press reaches it by synchronous
+            // work and file IO only, and abandoning the task would let it press untracked.
             if driver.state.value.performed.count > performedBefore {
                 clock.advance(by: .milliseconds(250))
             }
-            spins += 1
-            if spins > 1_000_000 {
-                Issue.record("seed \(seed) tick \(tickIndex): press task did not finish")
-                task.cancel()
-                killed = true
-                break
-            }
             await Task.yield()
-        }
-        driver.state.update { $0.pressActive = false }
-        if armLock {
-            verifier.state.update { $0.flipSessionAfterVerify = false }
-            if verifier.state.value.flipFiredCount > flipsBefore {
-                lockFlipDone = true
-                lockFlipUntilTick = tickIndex + 15
-            }
         }
         if killed {
             killsDone += 1
@@ -1343,8 +1624,25 @@ private final class SimRun: @unchecked Sendable {
             do { operation = try journalFile.load().intent?.operation } catch { operation = nil }
             if let operation { killedOps.insert(operation) }
             _ = await task.value
+            driver.state.update { $0.pressActive = false }
+            if armLock {
+                verifier.state.update { $0.flipSessionAfterVerify = false }
+                if verifier.state.value.flipFiredCount > flipsBefore {
+                    lockFlipDone = true
+                    lockFlipUntilTick = tickIndex + 15
+                }
+            }
             await restartListener()
             return
+        }
+        driver.state.update { $0.pressActive = false }
+        blind.active.update { $0 = false }
+        if armLock {
+            verifier.state.update { $0.flipSessionAfterVerify = false }
+            if verifier.state.value.flipFiredCount > flipsBefore {
+                lockFlipDone = true
+                lockFlipUntilTick = tickIndex + 15
+            }
         }
         let report: PressReport
         if let boxed = box.value {
@@ -1352,9 +1650,32 @@ private final class SimRun: @unchecked Sendable {
         } else {
             report = await task.value
         }
+        if case .notPressed(.ownerRule) = report.result, ownerOppositeCovers(order.snapshot) {
+            ownerRefusals.insert(report.ticket.alert)
+        }
         promote()
-        deliver(.pressFinished(report))
+        var delivered = report
+        if mistake == .unconfirmedSlotFreed, case .unconfirmed = report.result {
+            delivered.result = .notPressed(.busy)
+        }
+        let performed = driver.state.value.performed.dropFirst(performedBefore)
+        for press in performed where !press.exitedAtPress {
+            if let first = identityAtVerify[press.alert],
+                verifier.state.value.procs[order.snapshot.pid]?.identity != first
+            {
+                Issue.record("seed \(seed) tick \(tickIndex): \(press.alert) pressed for another process")
+            }
+        }
+        deliver(.pressFinished(delivered))
         await drain()
+        // A rule-saving press that saved nothing and has no rule to answer for it must stop Coral.
+        let unproven = performed.contains {
+            !$0.exitedAtPress && $0.duration != .once && $0.savedRuleUUID == nil
+                && $0.identicalEligible.isEmpty
+        }
+        if unproven, cachedStopReason == nil {
+            Issue.record("seed \(seed) tick \(tickIndex): unproven press did not stop Coral")
+        }
         promote()
     }
 
@@ -1365,6 +1686,9 @@ private final class SimRun: @unchecked Sendable {
     }
 
     private func restartListener() async {
+        listenerStarts += 1
+        identityAtVerify = [:]
+        blind.active.update { $0 = false }
         verifiedIdentityByAlert = [:]
         changedAlertIDs = []
         pending.removeAll()
@@ -1383,7 +1707,7 @@ private final class SimRun: @unchecked Sendable {
         policyLoadedVersion = -1
         savedIDsCache = nil
         press = makePress()
-        let recovery = await press.recover()
+        let recovery = press.recover()
         for completed in recovery.completed {
             recoveredCompleted.append(completed)
             var line = LogRecord(
@@ -1470,6 +1794,7 @@ private final class SimRun: @unchecked Sendable {
     }
 
     private func relaunch(pid: Int32, unreadable: Bool) {
+        relaunchedPIDs.insert(pid)
         verifier.state.update { state in
             guard var proc = state.procs[pid] else { return }
             proc.identity = ProcessIdentity(
@@ -1725,6 +2050,9 @@ private final class SimRun: @unchecked Sendable {
         if rng.chance(1), let number = randomVisible(), rng.chance(30) {
             _ = driver.state.update { $0.controlsDisabled.insert(number) }
         }
+        if rng.chance(1), let number = randomVisible() {
+            _ = driver.state.update { $0.controlsStuck.insert(number) }
+        }
 
         syncDesiredStates()
         expireWorldEpisodes()
@@ -1751,6 +2079,7 @@ private final class SimRun: @unchecked Sendable {
                 state.nextSelectMode = .normal
                 state.nextDurationMode = .normal
                 state.nextOpenRefused = 0
+                state.controlsStuck = []
                 for number in state.order {
                     if var win = state.windows[number] {
                         win.collapsed = false
@@ -1820,11 +2149,29 @@ private final class SimRun: @unchecked Sendable {
         promote()
     }
 
+    /// The world, not the book, says a press of this alert is impossible: its duration radios are disabled.
+    private func controlDisabled(_ alert: AlertSummary) -> Bool {
+        driver.state.value.controlsDisabled.contains(alert.id.window.number)
+    }
+
+    /// The world, not the book, says this window already had its one press, for an earlier alert.
+    private func windowReused(_ alert: AlertSummary) -> Bool {
+        driver.state.value.performed.contains {
+            $0.alert.window == alert.id.window && $0.alert != alert.id
+        }
+    }
+
+    /// An open alert that can never be pressed, for a cause that holds in the world.
+    private func held(_ alert: AlertSummary) -> Bool {
+        (controlDisabled(alert) && alert.reason.hasSuffix("duration is disabled"))
+            || (windowReused(alert) && alert.reason.hasSuffix("this window was already pressed"))
+    }
+
     private func isTerminal(quietTicks: Int) -> Bool {
         guard quietTicks >= 170, pending.isEmpty, pendingPress == nil, outstandingPress == nil,
             activeWatches.isEmpty, cachedStopReason == nil
         else { return false }
-        guard book.alerts.allSatisfy({ $0.standing != .open }) else { return false }
+        guard book.alerts.allSatisfy({ $0.standing != .open || held($0) }) else { return false }
         var intent: PressIntent?
         do { intent = try journalFile.load().intent } catch { intent = nil }
         return intent == nil
@@ -1868,7 +2215,7 @@ private final class SimRun: @unchecked Sendable {
     private func assertFinals() {
         let alerts = book.alerts
         #expect(
-            alerts.allSatisfy { $0.standing != .open },
+            alerts.allSatisfy { $0.standing != .open || held($0) },
             "seed \(seed): alerts still open at the end: \(alerts.filter { $0.standing == .open })")
         for alert in alerts {
             if case .left = alert.standing {
@@ -1931,9 +2278,37 @@ private final class SimRun: @unchecked Sendable {
         #expect(
             allowBlockLines == pressedRecords + recoveredCompleted.count,
             "seed \(seed): \(allowBlockLines) allow/block log lines for \(pressedRecords) confirmed records")
-        var intent: PressIntent?
-        do { intent = try journalFile.load().intent } catch { intent = nil }
-        #expect(intent == nil, "seed \(seed): journal intent left at the end")
+        for alert in alerts {
+            guard !deliberatelyLeftNumbers.contains(alert.id.window.number),
+                cbaCounts[alert.id] == nil,
+                !changedAlertIDs.contains(alert.id)
+            else { continue }
+            switch alert.standing {
+            case .pressed:
+                #expect(
+                    byID[alert.id] == 1,
+                    """
+                    seed \(seed): live verified alert \(alert.id) (kind \
+                    \(String(describing: kindByNumber[alert.id.window.number]))) performed \
+                    \(byID[alert.id] ?? 0) times, expected exactly once
+                    """)
+            case .left(.processChanged), .left(.unclearTwin), .left(.ownerRule):
+                // Deliberate outcomes the world spec does not fix in advance: a
+                // relaunched process, a twin a restart left unclear, the owner's
+                // permanent opposite rule winning (fault-injected).
+                continue
+            case .open where held(alert):
+                continue
+            case .left, .open:
+                Issue.record(
+                    """
+                    seed \(seed): alert \(alert.id) (kind \
+                    \(String(describing: kindByNumber[alert.id.window.number]))) ended \
+                    \(alert.standing) without a press
+                    """)
+            }
+        }
+        #expect(journalIntent() == nil, "seed \(seed): journal intent left at the end")
         #expect(cachedStopReason == nil, "seed \(seed): still stopped at the end")
         for number in visibleNumbers() {
             let present = driver.state.value.windows.filter { !$0.value.removed && $0.key == number }
@@ -1950,5 +2325,29 @@ private final class SimRun: @unchecked Sendable {
     func simulation(seed: Int) async throws {
         let run = try SimRun(seed: UInt64(seed))
         await run.run()
+    }
+
+    @Test("A second installation is turned away while the first one's press is out", arguments: 1...3)
+    func secondInstallationWaits(seed: Int) async throws {
+        let run = try SimRun(seed: UInt64(seed), twoInstallations: true)
+        await run.run()
+        #expect(run.turnedAway > 0)
+    }
+
+    @Test(
+        "Each deliberate mistake makes the simulation fail within a few seeds", arguments: SimMistake.allCases
+    )
+    func catches(mistake: SimMistake) async throws {
+        let caught = Locked(false)
+        for seed: UInt64 in 1...8 where !caught.value {
+            try await withKnownIssue("the simulation sees \(mistake.rawValue)", isIntermittent: true) {
+                let run = try SimRun(seed: seed, mistake: mistake)
+                await run.run()
+            } matching: { issue in
+                if "\(issue)".contains(mistake.caughtBy) { caught.update { $0 = true } }
+                return true
+            }
+        }
+        #expect(caught.value, "seeds 1 to 8 never said: \(mistake.caughtBy)")
     }
 }
