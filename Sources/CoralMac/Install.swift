@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// Why an install or uninstall could not be finished.
 public struct InstallError: Error, Equatable, CustomStringConvertible {
@@ -10,7 +11,7 @@ public struct InstallError: Error, Equatable, CustomStringConvertible {
 
 /// One `coral install` or `coral uninstall` run against one layout.
 ///
-/// Install writes the default policy only when none exists (create-new, never
+/// Install writes the starter policy only when none exists (create-new, never
 /// overwrite), reads the switch from the ledger and then leaves it alone:
 /// nothing here calls `setOn`, so the switch survives an update unchanged and
 /// a fresh installation, whose ledger has no switch row yet, is off. The
@@ -53,22 +54,6 @@ public struct CoralInstaller: Sendable {
         self.onStep = onStep
     }
 
-    /// The policy a fresh installation gets: switched-off by default, and
-    /// unsure cases are left for the owner.
-    public static let defaultPolicyText = """
-        # Coral policy. Coral installs this file only when none exists and
-        # never overwrites it afterwards. Edit it; Coral picks the change up.
-
-        # Your plain words, sent to the judge with every case it is asked about.
-        statement = "Allow what a program needs. Do not allow telemetry."
-
-        # When neither this policy nor the judge gives a clear answer, leave
-        # the alert open for you. The other choice is "allow_all", which
-        # presses Allow for a limited time instead; letting unknown programs
-        # through is your explicit choice, so the default is "leave".
-        on_undecided = "leave"
-        """
-
     private var binary: URL {
         layout.app.appending(path: "Contents/MacOS/\(CoralBundle.executableName)")
     }
@@ -78,12 +63,16 @@ public struct CoralInstaller: Sendable {
     /// Installs or updates this layout. Returns one line per fact, for the
     /// command to print.
     public func install() throws -> [String] {
+        // Refused before anything changes.
+        if layout.makeLink { try checkLinkPlace() }
         var lines = try writeDefaultPolicyIfMissing()
 
         let ledgerExisted = FileManager.default.fileExists(
             atPath: paths.database.path(percentEncoded: false))
         let ledger = try Ledger(paths.database)
         let wasOn = try ledger.isOn()
+        let switchLine =
+            ledgerExisted ? "switch unchanged: \(wasOn ? "on" : "off")" : "new installation: switch is off"
 
         if identity.isAdHoc {
             lines.append(
@@ -91,31 +80,65 @@ public struct CoralInstaller: Sendable {
                     + "development only, and Coral refuses to act with an ad hoc signature")
         }
 
-        try AppBundleInstaller(layout: layout, signer: signer).install(
-            sourceExecutable: sourceExecutable,
-            beforeSwap: { try service.unregister() },
-            onStep: onStep)
-
-        lines.append(registrationLine(try service.register()))
-
-        if layout.makeLink {
-            try makeLink()
-            lines.append(
-                "linked \(link.path(percentEncoded: false)) to \(binary.path(percentEncoded: false))")
+        // The old app's program unregisters itself; after the swap the new one registers.
+        let removal = OSAllocatedUnfairLock<ListenerService.Removal?>(initialState: nil)
+        let updating = FileManager.default.fileExists(atPath: layout.app.path(percentEncoded: false))
+        do {
+            try AppBundleInstaller(layout: layout, signer: signer).install(
+                sourceExecutable: sourceExecutable,
+                beforeSwap: {
+                    let removed = try service.unregister()
+                    removal.withLock { $0 = removed }
+                },
+                onStep: onStep)
+        } catch {
+            // The old app is back, so its job comes back too.
+            if updating, removal.withLock({ $0 }) == .unregistered {
+                do {
+                    _ = try service.register()
+                } catch let second {
+                    throw failure(
+                        ["\(error)", "the old job could not be registered again: \(second)"],
+                        after: lines, switchLine)
+                }
+            }
+            throw error
         }
 
-        lines.append(
-            ledgerExisted
-                ? "switch unchanged: \(wasOn ? "on" : "off")"
-                : "new installation: switch is off")
+        var stale = false
+        if updating, case .stopped(let reason) = removal.withLock({ $0 }) {
+            stale = true
+            lines.append(
+                "note: the old program could not unregister its job (\(reason)), so the job was stopped")
+        }
+        do {
+            lines.append(registrationLine(try service.register(replacingStale: stale)))
+            if layout.makeLink { lines += try makeLink() }
+        } catch {
+            throw failure(["the new app is in place, but: \(error)"], after: lines, switchLine)
+        }
+
+        lines.append(switchLine)
         return lines
+    }
+
+    /// An install that failed with something to tell: what went wrong, then what had been done.
+    private func failure(_ problems: [String], after lines: [String], _ switchLine: String) -> InstallError {
+        InstallError((problems + lines + [switchLine]).joined(separator: "\n"))
     }
 
     /// Unregisters this layout's job and removes its job plist file and its
     /// link. The policy, the ledger and the app bundle stay.
     public func uninstall() throws -> [String] {
-        try service.unregister()
-        var lines = ["unregistered background job \(layout.serviceLabel)"]
+        var lines: [String]
+        switch try service.unregister() {
+        case .unregistered: lines = ["unregistered background job \(layout.serviceLabel)"]
+        case .stopped(let reason):
+            lines = [
+                "stopped background job \(layout.serviceLabel), but could not unregister it (\(reason)); "
+                    + "switch Coral off in System Settings > General > Login Items if it is still listed"
+            ]
+        }
 
         let plist = home.appending(path: "Library/LaunchAgents/\(layout.servicePlistName)")
         if FileManager.default.fileExists(atPath: plist.path(percentEncoded: false)) {
@@ -139,63 +162,26 @@ public struct CoralInstaller: Sendable {
         try AppBundleInstaller(layout: layout, signer: signer).recover()
     }
 
-    /// The default policy, created with mode 0600 and never overwritten. A folder Coral creates is
-    /// restricted to 0700; a folder that was already there keeps its permissions and is only noted
-    /// when it is world-readable.
+    /// The starter policy, if there is none. A folder that is world-readable is only noted.
     private func writeDefaultPolicyIfMissing() throws -> [String] {
-        let folder = paths.policy.deletingLastPathComponent()
-        let folderPath = folder.path(percentEncoded: false)
+        let folder = paths.policy.deletingLastPathComponent().path(percentEncoded: false)
         let policyPath = paths.policy.path(percentEncoded: false)
-        let existed = FileManager.default.fileExists(atPath: folderPath)
+        let written: StarterPolicy.Written
         do {
-            try FileManager.default.createDirectory(
-                at: folder, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
+            written = try StarterPolicy.writeIfMissing(at: paths.policy)
         } catch {
-            throw InstallError(
-                "creating \(folderPath) failed: \(error.localizedDescription)")
+            throw InstallError("\(error)")
         }
         var lines: [String] = []
-        if existed {
-            let mode =
-                (try? FileManager.default.attributesOfItem(atPath: folderPath))?[.posixPermissions]
-                as? Int
-            if let mode, mode & 0o004 != 0 {
-                lines.append(
-                    "note: the policy folder at \(folderPath) already existed and is world-readable; "
-                        + "leaving its permissions unchanged")
-            }
-        } else {
-            do {
-                try FileManager.default.setAttributes(
-                    [.posixPermissions: 0o700], ofItemAtPath: folderPath)
-            } catch {
-                throw InstallError(
-                    "making \(folderPath) private failed: \(error.localizedDescription)")
-            }
+        if written.folderIsWorldReadable {
+            lines.append(
+                "note: the policy folder at \(folder) already existed and is world-readable; "
+                    + "leaving its permissions unchanged")
         }
-        let descriptor = Darwin.open(
-            policyPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else {
-            if errno == EEXIST {
-                lines.append(
-                    "policy already exists at \(policyPath); leaving it unchanged")
-                return lines
-            }
-            throw InstallError(
-                "writing the default policy at \(policyPath) failed: "
-                    + String(cString: strerror(errno)))
-        }
-        defer { close(descriptor) }
-        do {
-            try PrivateFile.writeAll(Data(Self.defaultPolicyText.utf8), to: descriptor)
-            try PrivateFile.flush(descriptor)
-        } catch {
-            unlink(policyPath)
-            throw InstallError(
-                "writing the default policy at \(policyPath) failed: \(error.localizedDescription)")
-        }
-        lines.append("installed default policy at \(policyPath)")
+        lines.append(
+            written.created
+                ? "installed default policy at \(policyPath)"
+                : "policy already exists at \(policyPath); leaving it unchanged")
         return lines
     }
 
@@ -212,8 +198,40 @@ public struct CoralInstaller: Sendable {
         }
     }
 
-    private func makeLink() throws {
+    /// Throws unless the link can be made without losing something: the place is free, or holds a
+    /// link or file that is Coral's.
+    private func checkLinkPlace() throws {
+        let path = link.path(percentEncoded: false)
+        // `fileExists` follows links, so a dangling one counts as free.
+        guard FileManager.default.fileExists(atPath: path), !linkPointsToBinary() else { return }
+        guard Self.isCoralProgram(link.resolvingSymlinksInPath()) else {
+            throw InstallError(
+                "\(path) is not a program Coral recognizes as its own, so it stays; "
+                    + "move it away or install with --no-link")
+        }
+    }
+
+    /// What the older version and this one say about themselves in their help.
+    private static let ownWords = [
+        "Reviews new LuLu passive blocks and decides which ones to allow",
+        "Answers the connection alerts of the LuLu firewall",
+    ]
+
+    private static func isCoralProgram(_ file: URL) -> Bool {
+        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return false }
+        // A compiled program, not a script or a note that quotes these words.
+        let magic = [UInt8](data.prefix(4))
+        guard magic == [0xCF, 0xFA, 0xED, 0xFE] || magic == [0xCA, 0xFE, 0xBA, 0xBE] else {
+            return false
+        }
+        return ownWords.contains { data.range(of: Data($0.utf8)) != nil }
+    }
+
+    private func makeLink() throws -> [String] {
         let folder = link.deletingLastPathComponent()
+        let path = link.path(percentEncoded: false)
+        let target = binary.path(percentEncoded: false)
+        let linked = ["linked \(path) to \(target)"]
         do {
             try FileManager.default.createDirectory(
                 at: folder, withIntermediateDirectories: true)
@@ -221,24 +239,31 @@ public struct CoralInstaller: Sendable {
             throw InstallError(
                 "creating \(folder.path(percentEncoded: false)) failed: \(error.localizedDescription)")
         }
-        if let destination = try? FileManager.default.destinationOfSymbolicLink(
-            atPath: link.path(percentEncoded: false))
-        {
-            if resolvesToBinary(destination) { return }
+        try checkLinkPlace()
+        var moved: [String] = []
+        if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: path) {
+            if resolvesToBinary(destination) { return linked }
             try remove(link, "link")
-        } else if FileManager.default.fileExists(atPath: link.path(percentEncoded: false)) {
-            throw InstallError(
-                "\(link.path(percentEncoded: false)) already exists and is not a link; "
-                    + "remove it and run install again")
+        } else if FileManager.default.fileExists(atPath: path) {
+            var aside = path + ".older"
+            var number = 2
+            while (try? FileManager.default.attributesOfItem(atPath: aside)) != nil {
+                aside = "\(path).older-\(number)"
+                number += 1
+            }
+            do {
+                try FileManager.default.moveItem(atPath: path, toPath: aside)
+            } catch {
+                throw InstallError("moving \(path) to \(aside) failed: \(error.localizedDescription)")
+            }
+            moved = ["moved the older Coral at \(path) to \(aside)"]
         }
         do {
-            try FileManager.default.createSymbolicLink(
-                atPath: link.path(percentEncoded: false),
-                withDestinationPath: binary.path(percentEncoded: false))
+            try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: target)
         } catch {
-            throw InstallError(
-                "linking \(link.path(percentEncoded: false)) failed: \(error.localizedDescription)")
+            throw InstallError("linking \(path) failed: \(error.localizedDescription)")
         }
+        return moved + linked
     }
 
     private func linkPointsToBinary() -> Bool {

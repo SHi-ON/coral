@@ -36,8 +36,8 @@ public enum PermissionCommand {
             lines.append(
                 "This coral is not running from Coral.app, so this answer applies to this "
                     + "process only; the listener's own answer comes from its status file. "
-                    + "Run the coral inside Coral.app instead, for example "
-                    + "~/Applications/Coral.app/Contents/MacOS/coral permission.")
+                    + "Ask through the app instead: "
+                    + "open -n ~/Applications/Coral.app --args permission")
         }
         return CommandOutput(lines: lines)
     }

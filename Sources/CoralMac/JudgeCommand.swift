@@ -21,8 +21,8 @@ public struct JudgeCommandCase: Sendable {
     }
 }
 
-/// `coral judge … [--json]` (§8.9): offline, reads only the policy, presses nothing, records
-/// nothing. Notes go to standard error; a failed judge is a printed case, never a failure here.
+/// `coral judge … [--json]` (§8.9): reads only the policy and the program file, presses nothing,
+/// records nothing. Notes go to standard error; a failed judge is a printed case, never a failure here.
 public enum JudgeCommand {
     /// The notes of a run under `allow_all`, once, for standard error.
     public static func notes(for policy: Policy) -> [String] {
@@ -35,7 +35,8 @@ public enum JudgeCommand {
 
     public static func run(
         cases: [JudgeCommandCase], policy: Policy, judge: any Judge, json: Bool, now: Date,
-        home: String, environment: [String: String] = ProcessInfo.processInfo.environment
+        home: String, environment: [String: String] = ProcessInfo.processInfo.environment,
+        verifier: SystemProgramVerifier = SystemProgramVerifier()
     ) async throws -> CommandOutput {
         var output = CommandOutput(notes: notes(for: policy))
         let context = Decide.Context(
@@ -44,11 +45,53 @@ public enum JudgeCommand {
                 path: judgeProgramPath(policy.judge.omp, environment: environment)),
             home: home, now: now)
         for commandCase in cases {
-            let result = try await one(commandCase, context: context, judge: judge)
+            let subject = await subject(for: commandCase, verifier: verifier)
+            if let note = subject.note, !output.notes.contains(note) { output.notes.append(note) }
+            let result = try await one(commandCase, subject: subject, context: context, judge: judge)
             output.lines.append(
-                json ? jsonLine(commandCase, result) : textLine(commandCase, result))
+                json ? jsonLine(commandCase, subject, result) : textLine(commandCase, subject, result))
         }
         return output
+    }
+
+    /// Who the case is about, and how that is known.
+    private struct Subject {
+        enum Identity: String {
+            /// Read from the program file, as the listener reads it.
+            case file
+            /// Taken from the path and `--signer`.
+            case assumed
+            /// The listener would not verify the program.
+            case refused
+        }
+
+        var identity: Identity
+        var program: Program
+        var refusal: String?
+        var note: String?
+    }
+
+    private static func subject(
+        for commandCase: JudgeCommandCase, verifier: SystemProgramVerifier
+    ) async -> Subject {
+        let assumed = program(for: commandCase)
+        let path = DisplayText.clean(assumed.path)
+        func matchedByPath(_ why: String) -> Subject {
+            Subject(
+                identity: .assumed, program: assumed,
+                note: "\(path): \(why), so it is matched by its path and as "
+                    + "\(DisplayText.signer(assumed.signer)); a real alert may be decided differently")
+        }
+        if commandCase.signer != nil { return matchedByPath("--signer was given") }
+        switch await verifier.inspect(path: assumed.path) {
+        case .notAProgram:
+            return matchedByPath("there is no program file there")
+        case .refused(let why):
+            return Subject(identity: .refused, program: assumed, refusal: why)
+        case .program(var program):
+            if let name = commandCase.program { program.name = name }
+            return Subject(identity: .file, program: program)
+        }
     }
 
     private struct Result {
@@ -58,12 +101,20 @@ public enum JudgeCommand {
     }
 
     private static func one(
-        _ commandCase: JudgeCommandCase, context: Decide.Context, judge: any Judge
+        _ commandCase: JudgeCommandCase, subject: Subject, context: Decide.Context, judge: any Judge
     ) async throws -> Result {
-        let program = program(for: commandCase)
+        let program = subject.program
         let host = try checkedHost(commandCase)
         let port = try checkedPort(commandCase)
         let transport = try checkedProtocol(commandCase).uppercased()
+        if let why = subject.refusal {
+            let decision = Decision(
+                verdict: .leave, source: .fallback,
+                reason: "the listener would not verify this program and would leave the alert open: \(why)")
+            return Result(
+                decision: decision, elapsedMilliseconds: 0,
+                onUndecided: context.policy.onUndecided.rawValue)
+        }
         var input = DecisionInput(
             snapshot: AlertSnapshot(
                 id: AlertID(
@@ -224,19 +275,30 @@ public enum JudgeCommand {
         }
     }
 
-    /// `path -> host:port decision=D source=S button=B duration=U on_undecided=X elapsed_ms=N scores=… reason=…`
-    private static func textLine(_ commandCase: JudgeCommandCase, _ result: Result) -> String {
+    /// `path -> host:port decision=D source=S button=B duration=U on_undecided=X elapsed_ms=N scores=…
+    /// identity=file|assumed|refused [signer="…" bundle_id=B] reason=…`
+    private static func textLine(
+        _ commandCase: JudgeCommandCase, _ subject: Subject, _ result: Result
+    ) -> String {
         let decision = result.decision
         let path = DisplayText.clean(commandCase.path ?? "")
         let host = DisplayText.clean(commandCase.host ?? "")
+        var identity = "identity=\(subject.identity.rawValue)"
+        if subject.identity == .file {
+            let bundleID = subject.program.bundleID.map { DisplayText.clean($0) } ?? "-"
+            identity += " signer=\"\(DisplayText.signer(subject.program.signer))\" bundle_id=\(bundleID)"
+        }
         return "\(path) -> \(host):\(commandCase.port) decision=\(decision.verdict.rawValue) "
             + "source=\(decision.source.rawValue) button=\(button(decision)) "
             + "duration=\(duration(decision)) on_undecided=\(result.onUndecided) "
             + "elapsed_ms=\(result.elapsedMilliseconds) scores=\(CommandSupport.scoresText(decision.scores)) "
-            + "reason=\(DisplayText.clean(decision.reason))"
+            + "\(identity) reason=\(DisplayText.clean(decision.reason))"
     }
 
-    private static func jsonLine(_ commandCase: JudgeCommandCase, _ result: Result) -> String {
+    private static func jsonLine(
+        _ commandCase: JudgeCommandCase, _ subject: Subject, _ result: Result
+    ) -> String {
+        let found = subject.identity == .file
         let decision = result.decision
         let scores =
             decision.scores.map { scores in
@@ -247,11 +309,17 @@ public enum JudgeCommand {
             } ?? "null"
         let fields: [(String, String)] = [
             ("label", commandCase.label.map(quoted) ?? "null"),
-            ("program", quoted(DisplayText.clean(program(for: commandCase).name))),
+            ("program", quoted(DisplayText.clean(subject.program.name))),
             ("path", quoted(DisplayText.clean(commandCase.path ?? ""))),
             ("host", quoted(DisplayText.clean(commandCase.host ?? ""))),
             ("port", String(commandCase.port)),
             ("protocol", quoted((try? checkedProtocol(commandCase)) ?? "tcp")),
+            ("identity", quoted(subject.identity.rawValue)),
+            ("signer", found ? quoted(DisplayText.signer(subject.program.signer)) : "null"),
+            (
+                "bundle_id",
+                subject.program.bundleID.map { quoted(DisplayText.clean($0)) } ?? "null"
+            ),
             ("decision", quoted(decision.verdict.rawValue)),
             ("source", quoted(decision.source.rawValue)),
             ("reason", quoted(DisplayText.clean(decision.reason))),

@@ -9,7 +9,7 @@ public struct CommandError: Error, Equatable, CustomStringConvertible {
 }
 
 /// What a command prints: lines for standard output, notes for standard error, and one failure
-/// message per failed item. Failures make the exit code 1 after every item was processed.
+/// message per failed item. Any failure makes the command exit 1 after every item was processed.
 public struct CommandOutput: Sendable {
     public var lines: [String]
     public var failures: [String]
@@ -21,8 +21,6 @@ public struct CommandOutput: Sendable {
         self.failures = failures
         self.notes = notes
     }
-
-    public var exitCode: Int32 { failures.isEmpty ? 0 : 1 }
 }
 
 /// Shared pieces of the commands in `Sources/coral`.
@@ -37,11 +35,23 @@ public enum CommandSupport {
         return URL(filePath: home)
     }
 
+    /// `--data-dir`, else the folder the installed app was installed with, else the default.
     public static func paths(
-        home: URL, dataDirectory: String?
+        home: URL, dataDirectory: String?, installed: InstalledApp? = .running()
     ) -> CoralPaths {
         CoralPaths(
-            home: home, dataDirectory: dataDirectory.map { URL(filePath: $0) })
+            home: home,
+            dataDirectory: dataDirectory.map { URL(filePath: $0).absoluteURL } ?? installed?.dataDirectory)
+    }
+
+    /// The ledger for a command that only reads or corrects it: a missing one is not created.
+    public static func existingLedger(_ paths: CoralPaths) throws -> Ledger {
+        guard FileManager.default.fileExists(atPath: paths.database.path(percentEncoded: false)) else {
+            throw CommandError(
+                "no ledger at \(DisplayText.clean(paths.database.path(percentEncoded: false))): "
+                    + "Coral has recorded nothing there")
+        }
+        return try Ledger(paths.database)
     }
 
     /// The one missing-policy message (§1.7).
@@ -53,17 +63,13 @@ public enum CommandSupport {
 
     /// A policy from a file, or the missing-file error. Never a built-in default.
     public static func loadPolicy(at url: URL, home: String) throws -> Policy {
-        guard FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) else {
-            throw missingPolicy(at: url)
-        }
-        let data: Data
+        let found: Data?
         do {
-            data = try Data(contentsOf: url)
-        } catch CocoaError.fileReadNoSuchFile {
-            throw missingPolicy(at: url)
+            found = try PrivateFile.readPolicy(url)
         } catch {
             throw CommandError(DisplayText.clean("\(error)"))
         }
+        guard let data = found else { throw missingPolicy(at: url) }
         do {
             return try Policy(data: data, home: home)
         } catch {

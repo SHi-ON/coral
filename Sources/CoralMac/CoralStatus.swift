@@ -16,20 +16,18 @@ public struct CommandContext: Sendable {
     public var home: String
     public var layout: InstallLayout
 
-    /// `--data-dir` moves the data folder; the app path stays the final one, so a test
-    /// installation reports the job of a layout with the same app name unless it was
-    /// installed under another name.
-    public static func build(dataDirectory: String?) throws -> CommandContext {
+    /// An installed app speaks for itself: its own path, job and data folder. A plain build
+    /// means the final app. `--data-dir` only moves the folder that is read.
+    public static func build(
+        dataDirectory: String?, installed: InstalledApp? = .running()
+    ) throws -> CommandContext {
         guard let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty else {
             throw MissingHomeError()
         }
         let homeURL = URL(filePath: home)
-        let dataURL = dataDirectory.map { URL(filePath: $0) }
-        let layout =
-            dataURL.map { InstallLayout.test(app: InstallLayout.final(home: homeURL).app, dataDirectory: $0) }
-            ?? .final(home: homeURL)
         return CommandContext(
-            paths: CoralPaths(home: homeURL, dataDirectory: dataURL), home: home, layout: layout)
+            paths: CommandSupport.paths(home: homeURL, dataDirectory: dataDirectory, installed: installed),
+            home: home, layout: installed?.layout ?? .final(home: homeURL))
     }
 }
 
@@ -78,7 +76,7 @@ struct PolicyReading {
 
 func loadPolicy(paths: CoralPaths, home: String) -> PolicyReading {
     do {
-        guard let data = try PrivateFile.read(paths.policy) else {
+        guard let data = try PrivateFile.readPolicy(paths.policy) else {
             return PolicyReading(
                 policy: nil,
                 problem: "missing policy file \(paths.policy.path): run \"coral install\" first")

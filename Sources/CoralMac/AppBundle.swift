@@ -1,5 +1,7 @@
 import CoralCore
+import CryptoKit
 import Foundation
+import Security
 
 /// Identifiers every Coral bundle carries.
 public enum CoralBundle {
@@ -24,10 +26,6 @@ public struct InstallLayout: Equatable, Sendable {
 
     public static func final(home: URL) -> InstallLayout {
         InstallLayout(app: home.appending(path: "Applications/Coral.app"))
-    }
-
-    public static func test(app: URL, dataDirectory: URL) -> InstallLayout {
-        InstallLayout(app: app, dataDirectory: dataDirectory, makeLink: false)
     }
 
     public var isFinal: Bool {
@@ -103,38 +101,79 @@ public enum SigningIdentity: Equatable, Sendable {
         }
     }
 
-    /// The designated requirement signing writes and strict verification demands back.
-    public var requirement: String? {
+    /// What strict verification demands of a bundle signed for `teamID`.
+    public static func requirementExpression(teamID: String) -> String {
+        "anchor apple generic and identifier \"\(CoralBundle.identifier)\" "
+            + "and certificate leaf[subject.OU] = \"\(teamID)\""
+    }
+
+    public var requirementExpression: String? {
         switch self {
         case .adHoc: nil
-        case .developer(_, let teamID):
-            "designated => anchor apple generic and identifier \"\(CoralBundle.identifier)\" "
-                + "and certificate leaf[subject.OU] = \"\(teamID)\""
+        case .developer(_, let teamID): Self.requirementExpression(teamID: teamID)
         }
     }
 
-    /// The first codesigning identity in `security find-identity` output, with its team id.
-    public static func parseFindIdentityOutput(_ output: String) -> (identity: String, teamID: String)? {
+    /// The designated requirement signing writes into the signature.
+    public var requirement: String? { requirementExpression.map { "designated => " + $0 } }
+
+    /// The first codesigning identity in `security find-identity` output: the SHA-1 of its
+    /// certificate and its name.
+    public static func parseFindIdentityOutput(_ output: String) -> (fingerprint: String, name: String)? {
         for line in output.split(separator: "\n") {
-            guard let open = line.firstIndex(of: "\""), let close = line.lastIndex(of: "\""), open < close
+            guard let open = line.firstIndex(of: "\""), let close = line.lastIndex(of: "\""), open < close,
+                let fingerprint = line[..<open].split(separator: " ").last,
+                fingerprint.count == 40, fingerprint.allSatisfy(\.isHexDigit)
             else { continue }
-            let identity = String(line[line.index(after: open)..<close])
-            guard identity.hasSuffix(")"), let paren = identity.lastIndex(of: "(") else { continue }
-            let teamEnd = identity.index(before: identity.endIndex)
-            let teamID = String(identity[identity.index(after: paren)..<teamEnd])
-            if !teamID.isEmpty, teamID.allSatisfy({ $0.isLetter || $0.isNumber }) {
-                return (identity, teamID)
-            }
+            return (String(fingerprint), String(line[line.index(after: open)..<close]))
         }
         return nil
     }
 
+    /// The team of a signing certificate: its organizational unit, which is what
+    /// `certificate leaf[subject.OU]` compares. The text in parentheses of an Apple Development
+    /// certificate's name is a different id.
+    public static func teamID(of certificate: SecCertificate) -> String? {
+        let subject = kSecOIDX509V1SubjectName as String
+        let unit = kSecOIDOrganizationalUnitName as String
+        guard
+            let values = SecCertificateCopyValues(certificate, [subject] as CFArray, nil)
+                as? [String: [String: Any]],
+            let fields = values[subject]?[kSecPropertyKeyValue as String] as? [[String: Any]],
+            let team = fields.first(where: { $0[kSecPropertyKeyLabel as String] as? String == unit })?[
+                kSecPropertyKeyValue as String] as? String,
+            !team.isEmpty, team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
+        else { return nil }
+        return team
+    }
+
+    /// The certificates of the keychains. Certificates are public, so reading them asks nothing.
+    private static func keychainCertificates() throws -> [SecCertificate] {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassCertificate, kSecMatchLimit: kSecMatchLimitAll, kSecReturnRef: true,
+        ]
+        var found: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &found)
+        guard status == errSecSuccess, let certificates = found as? [SecCertificate] else {
+            throw AppBundleError("reading the keychain's certificates failed (\(status))")
+        }
+        return certificates
+    }
+
+    /// Ad hoc only when there is no certificate at all; one that cannot be read is an error. The
+    /// identity carries the certificate's fingerprint, so `codesign` uses exactly the
+    /// certificate the team was read from.
     public static func discoverDeveloperIdentity() throws -> SigningIdentity {
         let output = try runCodeTool("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"])
-        guard let parsed = parseFindIdentityOutput(output) else {
-            throw AppBundleError("no codesigning identity found in the keychain")
+        guard let parsed = parseFindIdentityOutput(output) else { return .adHoc }
+        let certificate = try keychainCertificates().first { certificate in
+            Insecure.SHA1.hash(data: SecCertificateCopyData(certificate) as Data)
+                .map { String(format: "%02X", $0) }.joined() == parsed.fingerprint.uppercased()
         }
-        return .developer(identity: parsed.identity, teamID: parsed.teamID)
+        guard let certificate, let teamID = teamID(of: certificate) else {
+            throw AppBundleError("the certificate of \(parsed.name) names no team")
+        }
+        return .developer(identity: parsed.fingerprint, teamID: teamID)
     }
 }
 
@@ -152,7 +191,8 @@ public struct CodesignSigner: AppBundleSigning {
         var arguments = ["--force"]
         if !identity.isAdHoc { arguments += ["--options", "runtime"] }
         arguments += ["--sign", identity.codesignIdentity]
-        if let requirement = identity.requirement { arguments += ["-r", requirement] }
+        // A leading "=" makes codesign read the text itself; without it, it is a file name.
+        if let requirement = identity.requirement { arguments += ["-r", "=" + requirement] }
         arguments.append(bundle.path(percentEncoded: false))
         do {
             _ = try runCodeTool("/usr/bin/codesign", arguments)
@@ -163,7 +203,7 @@ public struct CodesignSigner: AppBundleSigning {
 
     public func verifyStrict(bundle: URL) throws {
         var arguments = ["--verify", "--strict", "--deep"]
-        if let requirement = identity.requirement { arguments += ["-R", requirement] }
+        if let expression = identity.requirementExpression { arguments += ["-R", "=" + expression] }
         arguments.append(bundle.path(percentEncoded: false))
         do {
             _ = try runCodeTool("/usr/bin/codesign", arguments)
@@ -290,9 +330,12 @@ public struct AppBundleInstaller: Sendable {
         let contents = stagingApp.appending(path: "Contents")
         let macOS = contents.appending(path: "MacOS")
         let agents = contents.appending(path: "Library/LaunchAgents")
+        let resources = contents.appending(path: "Resources")
         do {
             try manager.createDirectory(at: macOS, withIntermediateDirectories: true)
             try manager.createDirectory(at: agents, withIntermediateDirectories: true)
+            try manager.createDirectory(at: resources, withIntermediateDirectories: true)
+            try Data(PackageResources.Licenses_txt).write(to: resources.appending(path: "Licenses.txt"))
             let binary = macOS.appending(path: CoralBundle.executableName)
             try manager.copyItem(at: sourceExecutable, to: binary)
             let binaryPath = binary.path(percentEncoded: false)

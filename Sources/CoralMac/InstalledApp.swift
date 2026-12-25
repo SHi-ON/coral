@@ -1,0 +1,75 @@
+import Foundation
+
+/// An installed Coral bundle and what it says about itself: its sealed job plist names the job
+/// and, for a version under test, the data folder.
+public struct InstalledApp: Equatable, Sendable {
+    public let app: URL
+    public let dataDirectory: URL?
+
+    public var layout: InstallLayout {
+        InstallLayout(app: app, dataDirectory: dataDirectory, makeLink: dataDirectory == nil)
+    }
+
+    public var binary: URL { app.appending(path: "Contents/MacOS/\(CoralBundle.executableName)") }
+
+    /// Nil when there is no Coral bundle there, for example the older version's app.
+    public init?(bundle: URL) {
+        guard
+            let info = Self.plist(bundle.appending(path: "Contents/Info.plist")),
+            info["CFBundleIdentifier"] as? String == CoralBundle.identifier
+        else { return nil }
+        app = bundle
+        let agents = bundle.appending(path: "Contents/Library/LaunchAgents")
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: agents.path)) ?? []
+        let job = names.first { $0.hasSuffix(".plist") }.flatMap { Self.plist(agents.appending(path: $0)) }
+        let arguments = job?["ProgramArguments"] as? [String] ?? []
+        if let flag = arguments.firstIndex(of: "--data-dir"), flag + 1 < arguments.count {
+            dataDirectory = URL(filePath: arguments[flag + 1])
+        } else {
+            dataDirectory = nil
+        }
+    }
+
+    /// The bundle an executable lives in, through the `coral` link too; nil for a plain build.
+    public static func containing(executable: URL) -> InstalledApp? {
+        let file = executable.resolvingSymlinksInPath()
+        let folder = file.deletingLastPathComponent()
+        let contents = folder.deletingLastPathComponent()
+        let bundle = contents.deletingLastPathComponent()
+        guard folder.lastPathComponent == "MacOS", contents.lastPathComponent == "Contents",
+            bundle.pathExtension == "app"
+        else { return nil }
+        return InstalledApp(bundle: bundle)
+    }
+
+    public static func running() -> InstalledApp? {
+        Bundle.main.executableURL.flatMap { containing(executable: $0) }
+    }
+
+    /// The layout `install` works on: the options, else what the running app or the app already
+    /// at that path says about itself. Only the app named Coral gets the `coral` link.
+    public static func layoutToInstall(
+        app: URL?, dataDirectory: URL?, running: InstalledApp?, home: URL
+    ) -> InstallLayout {
+        let target = app ?? running?.app ?? InstallLayout.final(home: home).app
+        return InstallLayout(
+            app: target,
+            dataDirectory: dataDirectory ?? InstalledApp(bundle: target)?.dataDirectory,
+            makeLink: target.lastPathComponent == "Coral.app")
+    }
+
+    /// The layout `uninstall` works on: the installed bundle's own record comes first, because it
+    /// names the job that was registered.
+    public static func layoutToUninstall(
+        app: URL?, dataDirectory: URL?, running: InstalledApp?, home: URL
+    ) -> InstallLayout {
+        let target = app ?? running?.app ?? InstallLayout.final(home: home).app
+        return InstalledApp(bundle: target)?.layout
+            ?? InstallLayout(app: target, dataDirectory: dataDirectory)
+    }
+
+    private static func plist(_ url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+    }
+}

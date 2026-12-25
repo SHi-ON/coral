@@ -88,6 +88,8 @@ public struct SecuritySigningChecker: SigningChecking {
         let created = SecStaticCodeCreateWithPath(url as CFURL, [], &code)
         guard created == errSecSuccess, let code else { return .failed(created) }
         var flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures)
+        // An asking program may have written into its own bundle; that says nothing about its code.
+        if !strict { flags.insert(SecCSFlags(rawValue: kSecCSDoNotValidateResources)) }
         if strict {
             flags.insert(SecCSFlags(rawValue: kSecCSStrictValidate))
             flags.insert(SecCSFlags(rawValue: kSecCSCheckNestedCode))
@@ -265,8 +267,13 @@ public enum LuLuPathForm {
         return nil
     }
 
+    /// Like macOS, a bundle whose `Info.plist` names no executable runs the file with the bundle's
+    /// name; simulator runtimes ship XPC services like that.
     static func plistExecutable(inBundle bundle: String) -> String? {
-        plistDictionary(inBundle: bundle)?["CFBundleExecutable"] as? String
+        guard let info = plistDictionary(inBundle: bundle) else { return nil }
+        if let named = info["CFBundleExecutable"] as? String { return named }
+        let name = (bundle as NSString).lastPathComponent as NSString
+        return name.pathExtension.isEmpty ? nil : name.deletingPathExtension
     }
 
     static func bundleIdentifier(of bundle: String) -> String? {
@@ -396,6 +403,16 @@ final class CheckThreads: Sendable {
     }
 }
 
+/// What the signature of a program file says, without a running process.
+public enum FileInspection: Equatable, Sendable {
+    /// As the verifier would see the program running from this file.
+    case program(Program)
+    /// The listener would not verify a program running from this file.
+    case refused(String)
+    /// There is no program file there.
+    case notAProgram
+}
+
 /// Verifies who is asking, in process. Successful file checks are cached by file stamp; failures,
 /// timeouts and incomplete checks are never cached.
 public final class SystemProgramVerifier: ProgramVerifier {
@@ -439,6 +456,68 @@ public final class SystemProgramVerifier: ProgramVerifier {
         case .failure(.timedOut):
             return .unverified("check timed out", process: nil)
         }
+    }
+
+    /// The file form of the check, for a trial: `path` is a program file or the bundle around it.
+    public func inspect(path: String) async -> FileInspection {
+        switch await threads.run(timeout: timeout, { self.performInspect(path) }) {
+        case .success(let inspection): inspection
+        case .failure(.busy): .refused("all check threads are busy")
+        case .failure(.timedOut): .refused("check timed out")
+        }
+    }
+
+    private func performInspect(_ path: String) -> FileInspection {
+        var file = Self.canonical(path)
+        var isFolder = ObjCBool(false)
+        guard FileManager.default.fileExists(atPath: file, isDirectory: &isFolder) else {
+            return .notAProgram
+        }
+        if isFolder.boolValue {
+            while file.count > 1, file.hasSuffix("/") { file.removeLast() }
+            guard let name = LuLuPathForm.plistExecutable(inBundle: file),
+                let executable = ["\(file)/Contents/MacOS/\(name)", "\(file)/\(name)"]
+                    .first(where: { FileManager.default.fileExists(atPath: $0) })
+            else { return .notAProgram }
+            file = Self.canonical(executable)
+        }
+        guard let stamp = fileStamp(at: file) else { return .refused("program file unreadable") }
+        let pathForm = LuLuPathForm.form(ofExecutable: file)
+        switch checkedFile(file, stamp: stamp) {
+        case .failed(let status): return .refused("file signature check failed (\(status))")
+        case .incomplete: return .refused("file signature check incomplete")
+        case .unsigned:
+            return .program(Self.program(file: file, pathForm: pathForm, signer: .unsigned, key: pathForm))
+        case .signed(let info):
+            guard let derived = info.luLuIdentity(pathForm: pathForm) else {
+                return .refused("the signature names nothing that can be trusted")
+            }
+            return .program(
+                Self.program(file: file, pathForm: pathForm, signer: derived.signer, key: derived.key))
+        }
+    }
+
+    /// The signature of a file, cached by its stamp when the check ran to its end.
+    private func checkedFile(_ file: String, stamp: FileStamp) -> SigningResult {
+        if let cached = fileCache.withLock({ $0[stamp] }) { return cached }
+        let result = signing.staticInfo(
+            at: URL(filePath: file), strict: false, requirement: nil, enumerateSlices: true)
+        switch result {
+        case .signed, .unsigned:
+            fileCache.withLock { _ = $0.updateValue(result, forKey: stamp) }
+        case .incomplete, .failed:
+            break
+        }
+        return result
+    }
+
+    private static func program(file: String, pathForm: String, signer: Signer, key: String) -> Program {
+        let bundleID = LuLuPathForm.bundle(ofExecutable: file).flatMap {
+            LuLuPathForm.bundleIdentifier(of: $0)
+        }
+        return Program(
+            key: key, path: pathForm, name: (file as NSString).lastPathComponent, signer: signer,
+            bundleID: bundleID)
     }
 
     public func isUnchanged(_ program: VerifiedProgram) -> Bool {
@@ -510,19 +589,7 @@ public final class SystemProgramVerifier: ProgramVerifier {
             return .unverified(
                 "file changed since the process started; restart the program", process: identity)
         }
-        let fileResult: SigningResult
-        if let cached = fileCache.withLock({ $0[stamp] }) {
-            fileResult = cached
-        } else {
-            fileResult = signing.staticInfo(
-                at: URL(filePath: file), strict: false, requirement: nil, enumerateSlices: true)
-            switch fileResult {
-            case .signed, .unsigned:
-                fileCache.withLock { _ = $0.updateValue(fileResult, forKey: stamp) }
-            case .incomplete, .failed:
-                break
-            }
-        }
+        let fileResult = checkedFile(file, stamp: stamp)
         if case .failed(let status) = fileResult {
             return .unverified("file signature check failed (\(status))", process: identity)
         }
@@ -573,12 +640,7 @@ public final class SystemProgramVerifier: ProgramVerifier {
             return .unverified(
                 "process changed during the check", process: againIdentity ?? identity)
         }
-        let bundleID = LuLuPathForm.bundle(ofExecutable: file).flatMap {
-            LuLuPathForm.bundleIdentifier(of: $0)
-        }
-        let program = Program(
-            key: key, path: pathForm, name: (file as NSString).lastPathComponent,
-            signer: signer, bundleID: bundleID)
+        let program = Self.program(file: file, pathForm: pathForm, signer: signer, key: key)
         knownFiles.withLock { _ = $0.updateValue(file, forKey: identity) }
         return .verified(VerifiedProgram(program: program, process: identity, file: stamp))
     }

@@ -16,7 +16,8 @@ let package = Package(
             dependencies: [.product(name: "TOMLDecoder", package: "TOMLDecoder")]),
         .target(
             name: "CoralMac",
-            dependencies: ["CoralCore", .product(name: "Subprocess", package: "swift-subprocess")]),
+            dependencies: ["CoralCore", .product(name: "Subprocess", package: "swift-subprocess")],
+            resources: [.embedInCode("Licenses.txt")]),
         .executableTarget(
             name: "coral",
             dependencies: [
@@ -25,7 +26,12 @@ let package = Package(
             ]),
         .target(name: "CoralTestSupport", dependencies: ["CoralCore"]),
         .testTarget(name: "CoralCoreTests", dependencies: ["CoralCore", "CoralTestSupport"]),
-        .testTarget(name: "CoralMacTests", dependencies: ["CoralMac", "CoralTestSupport"]),
+        .testTarget(
+            name: "CoralMacTests",
+            dependencies: [
+                "coral", "CoralMac", "CoralTestSupport",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ]),
     ],
     swiftLanguageModes: [.v6]
 )

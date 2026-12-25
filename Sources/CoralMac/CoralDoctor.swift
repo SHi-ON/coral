@@ -43,15 +43,23 @@ public struct SystemLuLuChecker: LuLuChecking {
 
     private let folder: URL
     private let verifier: SystemProgramVerifier
+    private let locate: @Sendable () -> URL?
 
-    public init(folder: URL = Self.folder, verifier: SystemProgramVerifier = SystemProgramVerifier()) {
+    /// `folder` holds LuLu's preferences; the app itself may be installed anywhere, so it is found by
+    /// its bundle id.
+    public init(
+        folder: URL = Self.folder, verifier: SystemProgramVerifier = SystemProgramVerifier(),
+        locate: @escaping @Sendable () -> URL? = {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: SystemLuLuChecker.bundleIdentifier)
+        }
+    ) {
         self.folder = folder
         self.verifier = verifier
+        self.locate = locate
     }
 
     public func state() -> LuLuState {
-        let installed = FileManager.default.fileExists(
-            atPath: folder.appending(path: "LuLu.app").path)
+        let installed = locate().map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         let pid = NSWorkspace.shared.runningApplications.first {
             $0.bundleIdentifier == Self.bundleIdentifier
         }?.processIdentifier
@@ -282,7 +290,7 @@ public enum CoralDoctor {
                 warnings.append(
                     "old policy keys are ignored: \(policy.oldKeys.joined(separator: ", "))")
             }
-            warnings.append(contentsOf: entryWarnings(policy))
+            warnings.append(contentsOf: policy.entryWarnings)
         } else {
             let message =
                 reading.problem.map { "the policy does not load: \(DisplayText.clean($0))" }
@@ -290,7 +298,7 @@ public enum CoralDoctor {
             checks.append(
                 DoctorCheck(
                     name: "policy", message: message,
-                    fix: "run coral install, then fix the policy file"))
+                    fix: "run coral policy check and fix the file, or coral policy init if there is none"))
         }
 
         switch sources.jobStatus() {
@@ -380,9 +388,7 @@ public enum CoralDoctor {
                 name: name, message: "the Coral app signature names no team",
                 fix: "run coral install again")
         }
-        let requirement =
-            "designated => anchor apple generic and identifier \"\(CoralBundle.identifier)\" "
-            + "and certificate leaf[subject.OU] = \"\(team)\""
+        let requirement = SigningIdentity.requirementExpression(teamID: team)
         switch signing.staticInfo(at: app, strict: true, requirement: requirement, enumerateSlices: false) {
         case .signed:
             return DoctorCheck(name: name, message: "the Coral app signature and requirement are valid")
@@ -618,26 +624,6 @@ public enum CoralDoctor {
             }
         }
         return parts.last?.isEmpty == true || rest.hasSuffix(parts.last ?? "")
-    }
-
-    private static func entryWarnings(_ policy: Policy) -> [String] {
-        var warnings: [String] = []
-        for entry in policy.allow {
-            let reason = DisplayText.quotable(entry.reason)
-            if !entry.programs.isEmpty, entry.signer == nil {
-                warnings.append(
-                    "allow entry \"\(reason)\" names a program by path without a signer: "
-                        + "a signed copy at that path is not covered; add signer "
-                        + "(and require_signer to pin the path)")
-            }
-            if entry.anyHost {
-                warnings.append(
-                    "allow entry \"\(reason)\" has any_host = true: it covers every host and "
-                        + "address, and a program block on a host name does not catch the same "
-                        + "server by bare address unless a name is recovered")
-            }
-        }
-        return warnings
     }
 
     /// The text form: one `ok:` or `problem: ... - fix: ...` line per check, then warnings,
