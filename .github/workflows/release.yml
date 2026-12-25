@@ -1,6 +1,7 @@
 name: release
 
-# A version tag publishes. A manual run on main rehearses everything except publishing.
+# A version tag publishes. A manual run on main or a release/v* branch rehearses everything
+# except publishing.
 on:
   push:
     tags: ['v*']
@@ -15,7 +16,9 @@ concurrency:
 
 jobs:
   checks:
-    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'push' || github.ref == 'refs/heads/main' ||
+      startsWith(github.ref, 'refs/heads/release/v')
     uses: ./.github/workflows/ci.yml
 
   notes:
@@ -48,7 +51,12 @@ jobs:
             git fetch --force --no-tags origin "refs/tags/$tag:refs/tags/$tag"
             swift Tools/Release.swift validate "$tag"
           else
-            swift Tools/Release.swift rehearse
+            # A release branch holds a candidate: the next commit of main.
+            if [ "$GITHUB_REF" = refs/heads/main ]; then
+              swift Tools/Release.swift rehearse
+            else
+              swift Tools/Release.swift rehearse --candidate
+            fi
             tag=v$CORAL_CLI_VERSION
           fi
           {

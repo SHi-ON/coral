@@ -112,43 +112,56 @@ git commit -m "release: vX.Y.0"
 
 ### 3. Verify and rehearse
 
-Replace or remove every `[DRAFT` sentence first. The `audit` check reads the notes of a release
-commit too, so CI fails on a marker.
-
-Before the push:
+The release commit stays off `main` until it has been rehearsed. Run the live cases on a build of
+this commit. After that only `docs/releases/vX.Y.0.md`, `CHANGELOG.md` and `README.md` may be
+amended: `git diff --stat <tested> HEAD` must list nothing else. Note the tested commit in the
+release's issue. Replace or remove every `[DRAFT` sentence before the push, because `audit` reads
+the notes too and CI fails on a marker.
 
 ```sh
+git fetch origin
 swift format lint --strict -r Sources Tests Tools Package.swift
 swift build -c release --only-use-versions-from-resolved-file
 swift test --no-parallel --only-use-versions-from-resolved-file
 swift Tools/Release.swift audit origin/main HEAD
 swift Tools/Release.swift self-test
 swift Tools/Release.swift preview
+swift Tools/Release.swift rehearse --candidate
 ```
 
 `preview` writes `coral-X.Y.0-source.tar.gz` and `checksums.txt` to `.build/dist`, from the
-committed files only.
+committed files only. `rehearse` runs the tag checks without a tag. With `--candidate` it also
+takes a commit that is not on `main` yet, if that commit is a direct child of `origin/main`.
 
-`rehearse` runs the tag checks without a tag, and it needs the commit to be on `main`. So push,
-wait for CI, then rehearse, here or with a manual run of the release workflow, which does
-everything except publishing. Both come before the tag:
+Push the commit to a release branch and rehearse the release workflow there. A manual run does
+everything except publishing:
 
 ```sh
-git push origin main
-git fetch origin
-swift Tools/Release.swift rehearse
-gh workflow run release.yml -R Aureuma/coral --ref main
+git push origin HEAD:refs/heads/release/vX.Y.0
+gh workflow run release.yml -R Aureuma/coral --ref release/vX.Y.0
 gh run list -R Aureuma/coral -w release.yml -L 1
 gh run watch <run-id> -R Aureuma/coral --exit-status
 ```
 
-Read the `coral-source` and `coral-notes` files of that run. Also check from a fresh clone that
-`.build/release/coral --version` prints `coral X.Y.0`. If another commit lands on `main`, stop and
-start this step again. Never push a trial tag.
+Read the `coral-source` and `coral-notes` files of that run. Also check from a fresh clone of the
+branch that `.build/release/coral --version` prints `coral X.Y.0`.
 
-A failed rehearsal is repaired by a further commit on `main`, never by a tag. That commit raises
-PATCH, and only the commit that sets `X.Y.0` can be tagged, so the release then needs a new
-release commit for the next minor version, with its own changelog entry and notes.
+A failed rehearsal costs no version number. Repair the release commit and push the branch again.
+A fault elsewhere is fixed on `main` first; then rebase the release commit onto it. Both checks
+fail when `main` has moved. A change to anything but the three files above needs the live cases
+again.
+
+When the rehearsal passed, fast-forward `main` to exactly that commit and wait for CI. Never push
+a trial tag.
+
+```sh
+git push origin HEAD:main
+git push origin --delete release/vX.Y.0
+gh run list -R Aureuma/coral -w ci.yml -b main -L 1
+```
+
+From here on a new commit raises PATCH, and only the commit that sets `X.Y.0` can be tagged. A
+fault in it that is found now needs a new release commit for the next minor version.
 
 ### 4. Tag and publish
 
@@ -225,8 +238,7 @@ week. Check `git status`, `git worktree list` and the open pull requests in both
 
 ## When something fails
 
-Before the tag is pushed, a fault outside the commit is fixed and the rehearsal run again. A fault
-in the commit is repaired as [step 3](#3-verify-and-rehearse) says.
+Before the release commit is on `main`, repair it as [step 3](#3-verify-and-rehearse) says.
 
 - The release run failed before creating a draft: fix the cause. If the fix needs a new commit,
   it goes into the next minor version, because the pushed tag stays where it is. Otherwise rerun

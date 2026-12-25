@@ -4,6 +4,7 @@
 //   swift Tools/Release.swift preview           source archive and checksum in .build/dist
 //   swift Tools/Release.swift validate TAG      an annotated release tag and its notes
 //   swift Tools/Release.swift rehearse          the same checks before the tag exists
+//   swift Tools/Release.swift rehearse --candidate   also for the next commit of main, not yet on it
 //   swift Tools/Release.swift self-test         these checks against made-up repositories
 //
 // Release text is only ever read and written as data.
@@ -186,11 +187,13 @@ func audit(base: String, head: String, in repository: Repository) throws -> Int 
 // MARK: - Release tag
 
 /// Checks `commit` as the release `tag`. `tagged` requires the annotated tag to
-/// exist; a rehearsal runs before it does. `refProtected` is GitHub's answer on
-/// a run: anything but "true" means no ruleset guards the pushed tag.
+/// exist; a rehearsal runs before it does. A rehearsal of a `candidate` also
+/// takes a commit that is not on main yet, if its one parent is origin/main.
+/// `refProtected` is GitHub's answer on a run: anything but "true" means no
+/// ruleset guards the pushed tag.
 func validate(
     tag: String, commit: String, cliVersion: String, tagged: Bool,
-    refProtected: String? = nil, in repository: Repository
+    candidate: Bool = false, refProtected: String? = nil, in repository: Repository
 ) throws -> Notes {
     guard tag.hasPrefix("v"), let wanted = Version(tag.dropFirst()), wanted.patch == 0 else {
         throw Failure("\(tag) is not a release tag of the form vMAJOR.MINOR.0")
@@ -207,8 +210,16 @@ func validate(
             throw Failure("\(tag) is not protected: add the tag ruleset for v*, then rerun the run")
         }
     }
-    guard (try? repository.git(["merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"])) != nil
-    else { throw Failure("commit \(commit) is not on main") }
+    if (try? repository.git(["merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"])) == nil {
+        guard candidate, !tagged else { throw Failure("commit \(commit) is not on main") }
+        let parents = try repository.git(["rev-list", "--parents", "-n", "1", commit])
+            .split(separator: " ").dropFirst().map(String.init)
+        guard let main = repository.commit("refs/remotes/origin/main"), parents == [main] else {
+            throw Failure(
+                "commit \(commit) is not a direct child of origin/main; "
+                    + "rebase it on origin/main and rehearse again")
+        }
+    }
 
     let others = try repository.git(["tag", "--points-at", commit])
         .split(separator: "\n").map(String.init)
@@ -409,6 +420,25 @@ func selfTest() throws {
 
     try scratch.reference("refs/remotes/origin/main", parent)
     try expect("off main", fails: "is not on main") { _ = try check(good, tagged: false) }
+    func rehearse(_ commit: String) throws -> Notes {
+        try validate(
+            tag: "v0.3.0", commit: commit, cliVersion: "0.3.0", tagged: false, candidate: true,
+            in: repository)
+    }
+    guard try rehearse(good) == expected else { throw Failure("self-test: candidate differs") }
+    try scratch.annotatedTag("v0.3.0", at: good)
+    try expect("tag run on a candidate", fails: "is not on main") {
+        _ = try validate(
+            tag: "v0.3.0", commit: good, cliVersion: "0.3.0", tagged: true, candidate: true,
+            in: repository)
+    }
+    try scratch.delete("refs/tags/v0.3.0")
+    let between = try scratch.commit("0.2.8", parent: parent)
+    let ahead = try scratch.commit("0.3.0", parent: between, files: files)
+    try expect("two commits ahead", fails: "not a direct child") { _ = try rehearse(ahead) }
+    let moved = try scratch.commit("0.2.8", parent: parent, files: ["new": "file"])
+    try scratch.reference("refs/remotes/origin/main", moved)
+    try expect("main moved", fails: "not a direct child") { _ = try rehearse(good) }
 
     let broken: [(String, String, [String: String])] = [
         ("missing notes", "is missing", ["CHANGELOG.md": changelog]),
@@ -506,20 +536,24 @@ do {
         print("audit passed: \(count) commits")
     case ("preview", 1):
         try preview(in: repository)
-    case ("validate", 2), ("rehearse", 1):
+    case ("validate", 2), ("rehearse", 1), ("rehearse", 2):
         guard let head = repository.commit("HEAD") else { throw Failure("no commit is checked out") }
-        let tagged = arguments.count == 2
+        let tagged = arguments[0] == "validate"
+        let candidate = !tagged && arguments.count == 2
+        if candidate, arguments[1] != "--candidate" { throw Failure("rehearse takes only --candidate") }
         let tag = try tagged ? arguments[1] : "v\(version(at: head, in: repository))"
         let cli = try ProcessInfo.processInfo.environment["CORAL_CLI_VERSION"] ?? builtVersion(in: repository)
         let found = try validate(
-            tag: tag, commit: head, cliVersion: cli, tagged: tagged,
+            tag: tag, commit: head, cliVersion: cli, tagged: tagged, candidate: candidate,
             refProtected: ProcessInfo.processInfo.environment["GITHUB_REF_PROTECTED"], in: repository)
         try write(found, in: repository)
         print("\(tagged ? "valid" : "rehearsal passed"): \(found.title)")
     case ("self-test", 1):
         try selfTest()
     default:
-        throw Failure("usage: Release.swift audit BASE HEAD | preview | validate TAG | rehearse | self-test")
+        throw Failure(
+            "usage: Release.swift audit BASE HEAD | preview | validate TAG | "
+                + "rehearse [--candidate] | self-test")
     }
 } catch {
     FileHandle.standardError.write(Data("\(error)\n".utf8))
