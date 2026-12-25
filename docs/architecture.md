@@ -18,6 +18,17 @@ documentation comments give the exact meaning.
 out effects in the order returned and holds everything that is not a value: windows, the press slot, the
 journal. Nothing else finishes an alert or takes the press slot.
 
+`Listener` is one actor on its own `DispatchSerialQueue`, so calls that block (accessibility, SQLite,
+files) never sit on Swift's shared threads. `Press` is a helper object inside it: the compiler keeps the
+window driver, ledger and journal on that one queue.
+
+The listener goes on while a press waits for the program check or for LuLu's rules: ticks, window reads,
+checks, lookups and judge answers. It pauses only while the press itself touches or checks a window. Each
+window is read in a turn of its own on the queue, and a new window list does not restart a round of reads
+that is still out: new windows are read first, then the rest of the round. The alert whose press is out is
+not worked out again until the press has its result, and the next press starts only then. The journal is
+not worked off again while a press is out. The status file is written once a tick.
+
 Every asked operation carries a `Ticket` (alert, generation, policy fingerprint). Its result returns it,
 and a result that no longer fits is dropped. Each alert has at most one unanswered effect of each kind,
 and every effect with an answer gets exactly one.
@@ -58,13 +69,14 @@ every alert open and asks for a list again on the next tick.
 | `policyChanged` | Nothing is asked for a press while the file does not load; the last good fingerprint stays in force for tickets | Stays left, except below | Untouched | One notification when loading starts to fail |
 | `policyChanged` with a new fingerprint | Generation moves on; worked out again from verification; ready decisions and judge waits are dropped | Reopened and worked out again, except `processChanged` and `unclearTwin` | Untouched | A new policy reopens left alerts |
 | `ownerDecisionsChanged` with a new revision | Generation moves on; worked out again from verification | Reopened as above | Untouched | An owner decision reopens left alerts |
-| `journalLoaded` | Pressed marks and watches are taken over; an intent adds its mark. Nothing is read before this event, or a damage event | Same | Same | The journal is worked off before the first window |
+| `journalLoaded` | Pressed marks are taken over and watches not yet held are added; an intent adds its mark. Nothing is read before this event, or a damage event | Same | Same | The journal is worked off before the first window |
+| `journalRecovered` | The journal was read again: damage is over, watches not yet known are added | Same | Same | Recovery writes back what was held |
 | `journalDamaged` | Lists and reads for status continue if usable; nothing is opened or pressed until a later `journalLoaded` | Same | Same | Stopped until the owner removes the file |
 | `storageFailed` | Stops the book once (stop effect and notification), unless already stopped. Nothing is finished | Same | Same; its intent is not retired, because the listener skips that after a failed store | A result that cannot be stored leaves nothing to rely on |
 | `windowsListed` failure | Kept open; "gone" timers restart. `noPermission` also clears permission and notifies once per loss | Kept left | Kept | No list, empty or not, finishes an alert by itself |
-| `windowsListed` success | Permission held again. A new LuLu process ends every old alert at once (gone rules below) and asks for the restart report. Missing from a complete list starts or continues its gone timer; present clears it and any invalid mark | Same gone timers; a left alert that goes writes no new record | Same; a pressed alert that is gone frees its mark | An empty list counts only when no alert-sized window is on screen |
+| `windowsListed` success | Permission held again. A new LuLu process ends every old alert at once (gone rules below) and asks for the restart report. Missing from a complete list starts or continues its gone timer; present clears it and any invalid mark | Same gone timers; a left alert that goes writes no new record | Same; a window that is gone frees the marks of the alerts pressed in it | An empty list counts only when no alert-sized window is on screen |
 | `windowRead` full, same fingerprint | Snapshot stored. The first full reading completes a collapsed alert; a journal or in-run pressed mark makes it `pressed` never to be pressed again; an unclear twin mark makes it `left(.unclearTwin)` | Snapshot stored; standing unchanged | Snapshot stored; standing unchanged | Scope, duration and reverse DNS alone do not replace an alert |
-| `windowRead` full, other fingerprint | The old alert is no longer considered: it ends as gone at once (one `closedBeforeAnswered` if unrecorded) and a new alert starts for the window with a new first-sight moment. If its press is out, the old entry stays, marked vanished, until the report | Same replacement | Same replacement | The same window with another fingerprint is another alert |
+| `windowRead` full, other fingerprint | The old alert is no longer considered: it ends as gone at once (one `closedBeforeAnswered` if unrecorded) and a new alert starts for the window with a new first-sight moment. If its press is out, the old entry stays, marked vanished, until the report. In a window pressed in this run with the same process id and LuLu time stamp, the new entry is the pressed alert under another text: it stays open with that reason and is never worked on or recorded | Same replacement | Same replacement | The same window with another fingerprint is another alert |
 | `windowRead` collapsed | Name and endpoint stored; details count as closed. A different name or endpoint replaces the alert as above. Details once open are never opened again | Same | Same | A collapsed window has no fingerprint and is never judged or decided |
 | `windowRead` unreadable | Kept open with a reason; retries continue on the pace | Kept left | Kept | Unreadable says nothing about whether the alert is still open |
 | `windowRead` invalid | Invalid mark set. With a complete latest list that lacks the window, the alert is gone at once, unless its press is out | Same | Same, but a press out keeps the entry until its report | Invalid plus a complete list without the window is proof at once |
@@ -88,7 +100,8 @@ every alert open and asks for a list again on the next tick.
 | `judged` | Stored per waiter whose generation and policy still fit; deciding is asked again. Any scores answer clears the outage | Waiter dropped if stale | No effect | Answers for replaced or re-decided alerts change nothing |
 | `pressFinished` notPressed held or busy | Slot freed; the decision is kept and retried on the next tick | Cannot be the slot holder | Slot freed | The owner or a busy database is a passing hindrance |
 | `pressFinished` notPressed changed, unavailable or windowGone | Slot freed; worked out again from verification | Cannot be the slot holder | Slot freed | The basis changed; decide afresh |
-| `pressFinished` notPressed ownerRule or refused | Slot freed; `left(.ownerRule)` or `left(.controlRefused)`; an ended close is never tried again for that alert | Cannot be the slot holder | Slot freed | The owner wins over a press in flight |
+| `pressFinished` notPressed refused | Slot freed; a failed attempt: worked out again and tried on the pace, at once when a reading shows other controls disabled | Cannot be the slot holder | Slot freed | Nothing was pressed, so nothing is decided about the alert |
+| `pressFinished` notPressed ownerRule | Slot freed; `left(.ownerRule)`; an ended close is never tried again for that alert | Cannot be the slot holder | Slot freed | The owner wins over a press in flight |
 | `pressFinished` confirmed | `pressed` record with the saved rule; pressed mark kept until gone; intent retired after the record | Cannot be the slot holder | Slot freed; next decision or ended close may go at once | Only a confirmed press records allow or block |
 | `pressFinished` closed | `closedEnded` record; pressed mark kept until gone; intent retired | Cannot be the slot holder | Slot freed | An ended program's window is gone |
 | `pressFinished` closeUnproven | `unconfirmed` record, no stop; a watch is added and the alert is `pressed` never to be pressed again | Cannot be the slot holder | Slot freed | The close is not proven; watch the path |
@@ -99,6 +112,15 @@ every alert open and asks for a list again on the next tick.
 | `watchChecked` expired | Watch removed and ended | Same | Same | The watch is over |
 | `watchChecked` ruleAppeared | The book stops; the watch is consumed and ended | Same | Same | A new Block rule for a watched path stops Coral |
 
+An open alert whose next press needs a control that the present reading shows disabled is not pressed;
+its reason names the control. Its decision is kept, however long that takes, and made again only when
+something it rests on changes (policy, switch, owner decision, the alert or the program), so the judge is
+not asked again meanwhile. It is pressed as soon as a reading shows the control enabled. No other
+refusal of a control holds or leaves an alert, except this: after 3 refusals in a row before the button
+(a press or opening the details), the alert stays open with that reason and its controls rest until a
+reading of the window shows something else, the policy, switch or an owner decision changes, or 5 minutes
+have passed.
+
 Switched off: decide as usual (including judge and name lookups), press and open nothing, and record what
 Coral would have done (`wouldPress`, or a `left` record for a leave verdict). Switching on reopens such
 alerts and works them out again; the would-press record stays in the log.
@@ -108,7 +130,9 @@ gone; a complete list without it plus an invalid element counts at once. The tim
 partial list or a failed list. While a press is out, the evidence is collected but the alert stays until the
 report, and the slot is not freed by it. A new LuLu process ends all old alerts at once, recorded or not as
 above. The same window with another fingerprint is handled in the table: the old alert is finished as gone
-and is no longer considered; only the new alert, with its own first-sight moment, can be worked on.
+and is no longer considered; only the new alert, with its own first-sight moment, can be worked on. The
+exception is a window pressed in this run where process id and LuLu time stamp are unchanged: that is still
+the pressed alert, and it is never pressed again.
 
 Left alerts whose program ends: `left` alerts (except pressed and unclear twins) are still asked
 `checkProcess`. After 75 s awake with no alive answer, and still at every guard when the press is taken,
@@ -121,9 +145,13 @@ Identical twins: two windows are two alerts and are pressed separately, bound to
 one judge call when their queries are identical. Pressed marks carry only the LuLu process and the
 fingerprint, never the window, so after a restart two identical alerts match one mark equally: if it is
 unclear which of them was pressed, both are `left(.unclearTwin)`, listed for the owner, and neither is
-pressed. A mark is forgotten only when its window is proven gone: a pressed alert going frees one mark;
-an unclear twin going frees one mark only when fewer unclear twins remain than marks. An alert whose exact
-window and fingerprint this run already pressed is `pressed` at its first full reading and is never pressed
+pressed. A mark belongs to a window and a fingerprint and is forgotten only when that window is proven
+gone, not when it shows another alert, which is a new alert and may be pressed: a window going frees one
+mark for every alert pressed in it, and one for an unclear twin only when fewer unclear twins remain than
+marks. In a window this run pressed, only another process id or LuLu time stamp makes a new alert: an
+alert that changed in nothing but its shown text stays open with that reason and is never worked on. After
+a restart the journal's marks go by fingerprint. An alert whose exact window and fingerprint this run already pressed is `pressed` at its first full
+reading and is never pressed
 again. No alert is pressed twice, also across restarts, and no decision is verified again and again: one
 verification is outstanding per alert, a verified program is not re-verified until the work restarts, and
 failed verifications are retried on the pace below, never finishing the alert.
@@ -134,7 +162,7 @@ every 5 minutes. Judge outage notification once after 10 minutes down, cleared b
 
 Queues: press takes the ready decision with the oldest decision time, ties by alert number, its sequence
 number (lower is older). Judge effects go out by the time the alert first needed the judge, ties by alert
-number. A decision not pressed within 60 s is dropped and made again; so is a decision after a policy,
+number. A decision not pressed within 60 s is dropped and made again, unless it waits for a disabled control; so is a decision after a policy,
 switch or owner change.
 One alert has at most one unanswered effect of each kind. One slow, failing or held alert never holds up
 another, except the one press slot and the ended-program close, which wait while a live alert is judged,
@@ -152,6 +180,7 @@ ready or due.
 | `ownerDecisionsChanged` | ledger | a command recorded a decision |
 | `journalLoaded` | journal | state after the restart recovery, before the first window is read |
 | `journalDamaged` | journal | stopped until the owner removed the file |
+| `journalRecovered` | journal | a stop was cleared and the journal worked off again; only new watches are taken over |
 | `storageFailed` | listener | a record, stop or journal change could not be stored |
 | `windowsListed` | `WindowDriver.list` | the alert windows, or why there is no list |
 | `windowRead` | `WindowDriver.read` | one window, or its element is invalid |
@@ -186,7 +215,7 @@ ready or due.
 | `endWatch` | | drop a watch |
 | `notify` | | post a notification |
 | `reportLuLuRestart` | | report new Allow rules for any host |
-| `note` | | one diagnostic line when an alert's reason changes |
+| `note` | | one diagnostic line when an alert's reason changes. An open alert's reason is worked out from its state after every event, so it says why it is open now; the cause of a failed attempt stays until that step succeeds or the work starts over |
 
 ## The decision step
 
@@ -197,9 +226,33 @@ enters the book.
 
 ## One press
 
+One press runs at a time per user: a lock in the user's temporary folder is held from before the first
+change until the result, and a second installation tries again on its next tick. Opening closed details
+changes a window too, so it takes the same lock.
+
 The press code writes the journal intent and the pressed mark, records an Allow in the ledger before
 pressing, and removes intent and mark again if nothing was pressed. After a press it reports one result
 and leaves the intent; the book has it removed with `retireIntent` after `record` or `stop` succeeded.
+
+The listener reads the journal on every tick, so damage found during a run stops pressing like damage at
+start. Once the owner has removed the file, the journal is worked off again without a restart, and watches
+and marks still held in memory are written back.
+
+## Coral's own rules
+
+A rule that a press caused without an owner decision is Coral's, not the owner's. The ledger keeps its id
+for good in the table `coral_rules`, so it never counts as an owner decision; the rule saved for the
+owner's own `allow` or `block` stays the owner's. `spec-core.md` §4 gives the exact rules.
+
+## Waits
+
+| Wait | Limit |
+|---|---|
+| Judge answer, from handing the request to a ready gateway | 7 s |
+| Gateway start and answer together | 10 s |
+| Program check | 10 s on at most 4 threads |
+| Confirmation of a press in LuLu's rules | 10 s, read every 250 ms |
+| Proof that the window of an ended program's alert closed | 6 s |
 
 ## Protocols
 

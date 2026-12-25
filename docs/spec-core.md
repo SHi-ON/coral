@@ -25,9 +25,9 @@ File: `~/.config/coral/policy.toml` (TOML). Coral never overwrites it. The whole
 | `statement` | string | `""` | The owner's plain words; sent to the judge with every case |
 | `on_undecided` | `"leave"`, `"allow_all"` | `"leave"` | §2.4. Any other value, including `"block"` and `"allow"`, is refused with a message that names the two valid values. The default is `leave` because letting unknown programs through must be an explicit choice |
 | `shared_hosts` | [string] | [] | Extra suffixes where anyone can rent a name (§1.9) |
-| `[judge] omp` | string | `"omp"` | Judge program, non-empty |
+| `[judge] omp` | string | `"omp"` | Judge program, non-empty. A leading `~/` is the home folder; `~` anywhere else is literal |
 | `[judge] model` | string | `"@judge"` | Non-blank |
-| `[judge] timeout_seconds` | int 1 to 300 | 20 | The cap stops a setting that waits for ever. A caller never waits more than 7 s (§3.4), so larger values have no effect |
+| `[judge] timeout_seconds` | int 1 to 300 | 20 | The cap stops a setting that waits for ever. A caller waits at most 7 s from handing the request to a ready gateway, and 10 s for a start and the answer together (§3.4), so larger values have no effect |
 | `[cutoffs] block_telemetry` | 0 to 1 | 0.75 | Block at or above this score |
 | `[cutoffs] block_forbidden` | 0 to 1 | 0.70 | |
 | `[cutoffs] allow_telemetry_max` | 0 to 1 | 0.10 | |
@@ -143,7 +143,8 @@ The first `[[about]]` whose `programs` match (prefix without case) and for which
 - The file is read once per check; the fingerprint and the parsed text come from the same bytes.
 - A file that does not load never replaces the last good one. Coral does not press until it loads again, and notifies once.
 - At listener start with a bad file the listener runs, presses nothing, reports it and notifies once.
-- Commands with a missing file: `missing policy file <path>: run "coral install" first`, exit 1. `coral judge` alone falls back to the built-in default policy.
+- The policy is read only from a regular file below 1 MiB, opened without blocking; anything else does not load.
+- Commands with a missing file: `missing policy file <path>: run "coral install" first`, exit 1, `coral judge` included: without a policy nothing is decided and nothing is pressed.
 - A new policy, known by its fingerprint, reopens left alerts and voids decisions not yet pressed.
 
 ### 1.8 Fingerprints
@@ -239,11 +240,11 @@ At most 12 names are judged; more leave the alert to be left.
 
 ### 3.1 Process
 
-One warm process, `<omp> auth-gateway stdio`, started while the switch is on. It runs in its own process group (the group is killed, so helpers holding the pipes die too), with working folder `/` and exactly `PATH=/opt/homebrew/bin:/usr/bin:/bin` plus `HOME`, `USER`, `TMPDIR` if set, so no secret passes. Its error output is discarded and never logged, because it can carry credentials. Closing its input ends it, so it dies with the listener. It is restarted when the program file changes (device, inode, size, modification or status time) or when it fails, and ends after 10 minutes idle. There is no pool and no second parallel call.
+One warm process, `<omp> auth-gateway stdio`, started by a request, or ahead of it as soon as the policy does not decide an alert (before its names are looked up). It runs in its own process group (the group is killed, so helpers holding the pipes die too), with working folder `/` and exactly `PATH=/opt/homebrew/bin:/usr/bin:/bin` plus `HOME`, `USER`, `TMPDIR` if set, so no secret passes. Its error output is discarded and never logged, because it can carry credentials. Closing its input ends it, so it dies with the listener. It is restarted when the program file changes (device, inode, size, modification or status time) or when it fails, and ends after 10 minutes idle. There is no pool and no second parallel call.
 
 ### 3.2 Protocol: one JSON object per line
 
-The first line is a banner without `id` and is ignored. A request:
+The first line is a banner without `id` (`{"ready":true,"version":"…"}`): the gateway is ready, and the line is otherwise ignored. A request:
 
 ```json
 {"id":"7-0","path":"/v1/systemone","body":{"model":"@judge",
@@ -286,14 +287,14 @@ Failure texts: `failed to start judge <path>: <e>`, `judge timed out after Ns`, 
 | Constant | Value | Reason |
 |---|---|---|
 | Unanswered requests | 4, abandoned ones included | Bounds memory and load; a request whose caller gave up still occupies the gateway |
-| Caller's wait | at most 7 s | A connection is waiting; the objective is an answer within 10 s |
+| Caller's wait | at most 7 s from handing the request to a ready gateway, and at most 10 s for a start and the answer together | A connection is waiting; the objective is an answer within 10 s |
 | All 4 overdue | the process is ended within 5 s, waiting requests are sent to a new one | A stuck gateway must not block for ever |
 | Line length | 1 MiB | Memory |
 | Error message | 200 characters | Logs |
 | Idle exit | 10 min | An idle gateway holds hundreds of megabytes |
 | Names per judge call | 12 | Bounds one alert |
 
-Requests beyond 4 wait, oldest first, and their 7 s start when they are sent.
+Requests beyond 4 wait, oldest first, and their 7 s start when they are sent. The gateway is ready once its banner came; nothing is sent before. A request that waits for a start fails 10 s after it was asked, and a gateway that is not ready by then is ended. One that exits before its banner is started once more.
 
 ### 3.5 What is sent
 
@@ -334,9 +335,12 @@ CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT,
   scores_json TEXT NOT NULL, applied INTEGER NOT NULL);
 CREATE INDEX history_entry_idx ON history (entry_id, id);
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE coral_rules (rule_id TEXT PRIMARY KEY, added INTEGER NOT NULL, entry_id INTEGER);
 ```
 
 Plus one extra index on `(identity_key, identity_host, identity_port)`, by which entries are looked up.
+
+The index and `coral_rules` are additions under version 1: a ledger without them gets them on open. The older version creates and reads only its three tables, never lists the others, and so opens the same file.
 
 `verdict`: `allow`, `block`, `ask` (`leave` is stored as `ask`). `source`: `policy`, `judge`, `owner`, `fallback`; rows of older versions may hold `failure`, which is read as `fallback`. `programEnded` is never stored. `identity_host` is lowercased without trailing dots. `identity_signer` is the signer as compact JSON (`"apple"`, `"unsigned"`, `"ad_hoc"`, `{"developer":"…"}`).
 
@@ -345,6 +349,8 @@ Plus one extra index on `(identity_key, identity_host, identity_port)`, by which
 Operations:
 
 - record: find by the five identity fields. New: insert with `applied` 0 and a history row. Existing: an owner decision is never replaced by a decision of another source; `applied` is reset if `rule.uuid` changed; `decided` moves only if the effective decision changed; `rule_json` and `last_tried` are always updated; a history row only if decision or applied changed.
+- Coral's own rules: every id in `coral_rules`, and the `rule.uuid` of every entry whose source is not the owner and that was applied at any time, by the entry or a history row (the older version kept that only in the history). A LuLu rule with such an id is never an owner decision, neither Allow nor Block.
+- `coral_rules` gets the id of every new rule a press caused without an owner decision, Allow and Block, when the press is confirmed or restart recovery proves it (from a journal that says no owner decided it), and the earlier id of such an entry before `record` replaces it. Rows are never removed. The rule of an owner decision stays the owner's, and so does an identical rule that was there before the press.
 - set applied: history row only on change; missing id is `no ledger entry with id N`.
 - set saved uuid: replaces `rule_json.uuid` with the one LuLu gave the saved rule.
 - list by verdict and limit: `decided DESC, id DESC`. History by id ascending.
@@ -492,10 +498,18 @@ Dropped: there is one switch and no pause.
 
 ### 8.9 `judge`
 
-Reads only the policy (built-in default if missing) and presses nothing. Options: `--path` and `--host` and `--port` (1 to 65535) required; `--program` (default: the file name; needs `--path`); `--protocol tcp|udp` (informational); `--signer apple|ad-hoc|unsigned|<authority>` (default unsigned); `--file <jsonl>` (objects `label?, program?, path, host, port, protocol?, signer?`; blank lines skipped; a bad line is `file:N: not a case object`); `--json`. The key is the path. It waits like the listener (at most 7 s per request). Judge errors exit 0. Notes, such as the `allow_all` warning, go to standard error.
+Reads the policy and, unless `--signer` is given, the program file; presses and records nothing. A missing policy is the error of §1.7. Options: `--path` and `--host` and `--port` (1 to 65535) required; `--program` (default: the file name; needs `--path`); `--protocol tcp|udp` (informational); `--signer apple|ad-hoc|unsigned|<authority>` (default: as read from the file, else unsigned); `--file <jsonl>` (objects `label?, program?, path, host, port, protocol?, signer?`; blank lines skipped; a bad line is `file:N: not a case object`); `--json`. It waits like the listener (at most 7 s per request). Judge errors exit 0. Notes, such as the `allow_all` warning, go to standard error.
 
-Text: `path -> host:port decision=D source=S button=B duration=U on_undecided=X elapsed_ms=N scores=k=0.00 …|none reason=…`.
-JSON per case: `{label, program, path, host, port, protocol, decision: "allow"|"block"|"leave", source, reason, scores: {…}|null, button: "Allow"|"Block"|"none (leave alert)", duration: "Always"|"Expires in N hours"|"none", on_undecided, elapsed_ms}`.
+Who the program is (`identity`):
+
+- `file`: `--path` names a program file, or a bundle with one, and no signer is given. Signer, key, path form, name and bundle id come from the file as the listener derives them for a running program (`spec-live.md`), without the checks that need the process.
+- `refused`: the file fails the signature check, the check does not finish, or the signature names nothing usable. The case is left, source `fallback`, with that reason, and the judge is not asked: the listener would not verify the program.
+- `assumed`: no program file there, or `--signer` given. The key is the path, there is no bundle id, and a note on standard error says that a real alert may be decided differently.
+
+Recorded owner decisions, saved scores and recovered names play no part.
+
+Text: `path -> host:port decision=D source=S button=B duration=U on_undecided=X elapsed_ms=N scores=k=0.00 …|none identity=file|assumed|refused [signer="…" bundle_id=B|-] reason=…` (signer and bundle id with `file` only).
+JSON per case: `{label, program, path, host, port, protocol, identity, signer: string|null, bundle_id: string|null, decision: "allow"|"block"|"leave", source, reason, scores: {…}|null, button: "Allow"|"Block"|"none (leave alert)", duration: "Always"|"Expires in N hours"|"none", on_undecided, elapsed_ms}`.
 
 ### 8.10 `doctor`
 
@@ -508,9 +522,11 @@ Each check prints `ok: …` or `problem: … - fix: …`; any problem exits 1 wi
 1. Write the default policy if missing (never overwrite): `installed default policy at P` or `policy already exists at P; leaving it unchanged`. The default has `on_undecided = "leave"`.
 2. Build the app bundle beside the old one, sign it, check it, then swap by rename; recover an interrupted earlier swap first (`spec-live.md` §11).
 3. Unregister the job before replacing the app, register from the installed app.
-4. Link `~/.local/bin/coral` to the binary unless `--no-link`.
+4. Link `~/.local/bin/coral` to the binary unless `--no-link`; only an app named `Coral.app` gets the link. A program there that is recognized as Coral (the older version or this one) is replaced, a regular file after moving it to `coral.older` (then `coral.older-2`, …) with a message. Anything else stays, and `install` stops before changing anything.
 
 The switch keeps the state it had; a new installation is off. A saved stop survives. With `--app` and `--data-dir` a version under test is installed without touching the one in use, and its job gets the same data folder.
+
+An installed app reads its own path, job and data folder from its bundle, so its commands need no option. A plain build means the final app. Commands that only read or correct records never create the data folder.
 
 ### 8.12 `uninstall`
 
@@ -533,12 +549,22 @@ The last line appears only when scope is not `process`, or there is an expiry, p
 
 There are no `rules recent` or `rules show` commands: `list FILTER` covers them.
 
+### 8.14 `policy path|init|check [FILE]|use FILE`
+
+The guide for owners is `docs/policy.md`. None of these presses, records or touches the switch.
+
+- `path`: prints the policy's path.
+- `init`: writes the starter if there is no policy (mode 0600, a new folder 0700), never overwrites. The starter is compiled in, is what `install` writes, and equals `policy/example.toml`. A link to a missing file is an error.
+- `check`: loads `FILE`, or the policy, without using it. A load error names the entry and its number. It prints what happens when undecided, the statement, the judge, the programs allowed and blocked, the hosts allowed and blocked for every program, and warnings (`allow_all`, a path that never matches, an allow by path without signer, `any_host`). A file that others can read or write is warned about and still loads.
+- `use`: loads `FILE` first; a file that does not load changes nothing. If the policy is a symbolic link, it refuses. Else the present policy, loading or not, is copied to the first free `policy.toml.backup-N` (mode 0600), and a copy of `FILE` takes its place in one rename (mode 0600). The same bytes on a private file change nothing. The listener and a press read it as any other change (§1.7).
+
 ## 9. Files and version
 
 | Path | Use |
 |---|---|
-| `~/.config/coral/policy.toml` | Policy, never overwritten |
+| `~/.config/coral/policy.toml` | Policy, never overwritten by install; replaced only by `coral policy use`, which keeps `policy.toml.backup-N` |
 | `~/Library/Application Support/Coral/` | `coral.db`, `listen-log.jsonl`, `listen-status.json`, `listen-stopped.json`, `press-journal.json`, `listen.lock` |
+| `com.shi-on.coral.press.lock` in the user's temporary folder | One press at a time per user |
 | `~/Library/Logs/Coral/listen.log` | Diagnostics, 5 MB, one old file kept |
 | `~/Applications/Coral.app`, `~/.local/bin/coral` | App, link to its binary |
 | `/Library/Objective-See/LuLu/rules.plist` | Read only |
@@ -566,7 +592,7 @@ Repository:
 Package.swift  Package.resolved  .swift-format  .github/workflows/ci.yml
 README.md  CHANGELOG.md  SECURITY.md  THIRD_PARTY_NOTICES.md  LICENSE  AGENTS.md
 policy/example.toml
-docs/spec-core.md  docs/spec-live.md  docs/test-cases-core.md  docs/test-cases-live.md
+docs/policy.md  docs/spec-core.md  docs/spec-live.md  docs/test-cases-core.md  docs/test-cases-live.md
 Sources/CoralCore/  Sources/CoralMac/  Sources/coral/  Sources/CoralTestSupport/
 Tests/CoralCoreTests/  Tests/CoralMacTests/  Tests/Fixtures/
 ```

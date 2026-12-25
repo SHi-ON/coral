@@ -31,8 +31,8 @@ Build and test need macOS 27.0. Pressing buttons needs macOS 27.3.
 | `Sources/CoralTestSupport/` | Fakes for the protocols in CoralCore |
 | `Tests/CoralCoreTests/`, `Tests/CoralMacTests/` | Tests |
 | `Tests/Fixtures/` | Invented fixtures: policy files, LuLu rules, gateway |
-| `docs/` | `spec-core.md`, `spec-live.md`, `test-cases-core.md`, `test-cases-live.md` |
-| `policy/example.toml` | Commented example policy with neutral, made-up programs |
+| `docs/` | `policy.md` (the owner's guide; its `toml` examples are tested), `spec-core.md`, `spec-live.md`, `test-cases-core.md`, `test-cases-live.md` |
+| `policy/example.toml` | Commented starter policy with neutral, made-up programs; the same text as `StarterPolicy.swift` |
 | `Package.swift`, `Package.resolved`, `.swift-format`, `.github/workflows/ci.yml` | Package, pins, format, CI |
 
 Protocols with fakes: `WindowDriver`, `ProgramVerifier`, `RulesSource`, `Judge`,
@@ -41,7 +41,9 @@ logic comes from an injected monotonic clock; the wall clock is only for rule
 expiry, creation times and log text.
 
 One pure state machine, `AlertBook`, owns every alert and is the only thing that
-may finish one. The listener holds it on its own serial queue.
+may finish one. The listener is one actor on its own serial queue and holds the
+book, the window driver, the press and the journal there. It goes on while a press
+waits for the program check or for LuLu's rules.
 
 ## Safety rules
 
@@ -52,8 +54,8 @@ A change that breaks one of these is wrong even if its tests pass.
    Allow or Block also check LuLu's identity, the program, the alert's content,
    the owner's choices, scope, duration and LuLu's rules. Something unreadable
    counts as "no".
-2. One press at a time. A press is never repeated on the same alert, not even
-   after a restart.
+2. One press at a time per user, also across installations. A press is never
+   repeated on the same alert, not even after a restart.
 3. An Allow or Block for a running program that LuLu's rules do not confirm
    within 10 seconds, or that produced a different rule, stops Coral until the
    owner turns it on again.
@@ -84,8 +86,8 @@ A change that breaks one of these is wrong even if its tests pass.
   after the other. One commit per item.
 - No test waits for real time, uses the network, needs LuLu, or asks for a
   permission. Use the fakes in `CoralTestSupport` and injected clocks.
-- Coral never overwrites the owner's policy file. Install writes a default only
-  if the file is missing.
+- Only `coral policy use` replaces the owner's policy file, keeping the one before. Install
+  and `coral policy init` write the starter only if the file is missing.
 - Coral reads LuLu's rules file; it never writes it.
 - Keep the repository public-safe: no real names, hosts, home paths, ids, private
   products, or local folders in code, tests, fixtures or docs. Use invented

@@ -7,17 +7,39 @@ no answer, presses Allow or Block, and proves the result from the rules LuLu sav
 If a result does not match what Coral meant to do, Coral stops itself until you turn
 it on again.
 
+**Coral answers a firewall on your behalf, so read [Risks and limits](#risks-and-limits) first.**
+It is young software without a release yet. It installs switched off.
+
 Coral is written in Swift. It is a background listener with no window of its own.
 For one ordinary alert that nobody is touching, it is designed to press the button
 within 2 seconds when the policy decides and within 10 seconds when the judge is asked.
 
+## Risks and limits
+
+- A wrong Allow lets a program reach a host you would rather it could not. A wrong
+  Block can break a program you need. The rules Coral's presses save stay in LuLu.
+- The judge is an AI model. It can be wrong, and the names it judges are chosen by
+  the program that connects.
+- What the judge needs to know about a connection leaves your Mac
+  ([what is sent](#what-is-sent-to-the-judge-and-what-never-leaves-the-mac)).
+- Coral does not protect you from a program already running as your user
+  ([SECURITY.md](SECURITY.md)).
+- It is made for one setup: LuLu 4.6.0 on Apple silicon with macOS 27.3. A newer LuLu
+  may change its alert window.
+
+Coral is not a firewall and does not replace LuLu. It does not review LuLu's
+passive-mode blocks, edit or replace LuLu's rules file, restart LuLu, or run as root.
+There is no menu bar app or settings window, and no App Store version.
+
 ## Requirements
 
-- macOS 27.0 to build and test; macOS 27.3 to press buttons, because the
-  per-app permission Coral needs exists only there
-- Apple silicon
+- An Apple silicon Mac with macOS 27.3 or later. The code builds and its tests run on macOS 27.0,
+  but Coral presses buttons only on 27.3 or later, because the per-app permission it needs exists
+  only there
+- Xcode 27.3 (Swift tools 6.4), for building
+- A code signing certificate in your keychain (a free Apple ID is enough)
 - LuLu 4.6.0, running with passive mode off (LuLu shows no alerts in passive mode)
-- The `omp` command, for the judge
+- The `omp` command, signed in to a model provider, with a model for its `judge` role
 
 Intel Macs and macOS before 27 are not supported.
 
@@ -70,7 +92,10 @@ Coral sends to the judge, through `omp`, only these fields:
 - your policy statement
 - your policy's about text for this program, if you wrote any
 
-Nothing is sent for alerts the policy or you decided, for the judge's own program,
+Where an alert shows only an address and Coral has no name for it, the host sent is that address.
+The parent process is not sent, and no address is sent beside a name.
+
+A connection your policy or your own decision settles sends nothing. Nothing is sent for alerts the policy or you decided, for the judge's own program,
 for ports the judge is not asked about, or for unsafe input. The judge's questions
 are fixed; they never contain text from the alert.
 
@@ -89,57 +114,167 @@ LuLu's rules file but never writes it.
 
 ## Setup
 
-Do these steps in order.
+Do these steps in order, in Terminal.
 
-### 1. Build
+### 1. Xcode
 
-You need macOS 27.0 or later and an Apple Development certificate in your keychain;
-installing signs the app with it.
+Install Xcode 27.3 from the App Store or from
+[Apple's developer downloads](https://developer.apple.com/download/all/), open it once, then
+select it and check the version:
+
+```sh
+sudo xcode-select -s /Applications/Xcode.app
+swift --version
+```
+
+Use your Xcode's path if it is not `/Applications/Xcode.app`. `swift --version` must report 6.4
+or later.
+
+### 2. A signing certificate
+
+In Xcode, open Settings > Accounts, add your Apple ID, choose Manage Certificates and add an
+Apple Development certificate. Then check that macOS sees it:
+
+```sh
+security find-identity -v -p codesigning
+```
+
+It must list at least one valid identity. Install signs the app with the first one listed.
+
+Without a certificate, install still finishes, warns, and signs the app ad hoc. Such a build never
+presses anything, and `coral doctor` reports it. Add the certificate and run install again.
+
+### 3. Get the code
+
+```sh
+git clone https://github.com/SHi-ON/coral.git
+cd coral
+```
+
+Run the next two steps from this folder.
+
+### 4. Build
 
 ```sh
 swift build -c release
 ```
 
-### 2. Install
+### 5. Install
 
 ```sh
 .build/release/coral install
 ```
 
-Install writes a default policy if you do not have one yet (it never overwrites an
-existing policy), builds and signs `~/Applications/Coral.app`, links
-`~/.local/bin/coral` to its binary, and registers the background listener
-(`com.shi-on.coral.listener`, visible in Login Items). If macOS is waiting for your
-approval of the background job, approve it there.
-A new installation starts switched off. An update keeps the switch as it was.
+Install writes the starter policy if you do not have one yet (it never overwrites an existing
+policy), builds and signs `~/Applications/Coral.app`, links `~/.local/bin/coral` to its binary,
+and registers the background listener (`com.shi-on.coral.listener`). If macOS asks you to approve
+the background job, approve it in System Settings > General > Login Items. A new installation
+starts switched off. An update keeps the switch as it was.
 
-To try a policy before you rely on it, copy [policy/example.toml](policy/example.toml)
-to `~/.config/coral/policy.toml` and edit it. The example has `on_undecided = "leave"`:
-when nobody gives a clear answer, Coral leaves the alert open for you.
-
-### 3. Grant permission for LuLu only
+macOS does not search `~/.local/bin` by default. Add it to your `PATH`:
 
 ```sh
-coral permission
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+source ~/.zshrc
+coral --version
 ```
 
-This is the only command that may ask. Grant access to LuLu only, in System
-Settings > Privacy & Security > System & App Protection Override, the place the
-command names. Coral never asks for access to all apps. Without this permission on
-macOS 27.3, Coral does not press buttons.
+### 6. The judge
 
-### 4. Turn on
+Coral asks its judge through [omp](https://omp.sh). Install it and sign in to any model provider
+it supports:
+
+```sh
+curl -fsSL https://omp.sh/install | sh
+omp login
+command -v omp
+```
+
+Open a new terminal if `omp` is not found right after installing. Then give omp a model for its
+`judge` role. The file is `config.yml` in the folder that `omp config path` prints, normally
+`~/.omp/agent/config.yml`. Add, for example:
+
+```yaml
+modelRoles:
+  judge: typesafe/jev-1.14.0
+```
+
+Use a model of a provider you signed in to. `omp models --kind all` lists the models, and
+[omp's model documentation](https://github.com/can1357/oh-my-pi/blob/main/docs/models.md)
+describes the judge role. A provider may charge for use.
+
+The background listener searches only `/opt/homebrew/bin`, `/usr/bin` and `/bin`. If
+`command -v omp` printed another place, name it in your policy (`coral policy path`), at the end
+of the file:
+
+```toml
+[judge]
+omp = "~/.local/bin/omp"
+```
+
+Then make the policy yours ([docs/policy.md](docs/policy.md)) and run `coral policy check`. The
+starter has `on_undecided = "leave"`: when nobody gives a clear answer, Coral leaves the alert
+open for you. If you already have a policy from another Mac, run `coral policy use <file>`.
+
+### 7. Permission, for LuLu only
+
+Ask through the app, so that macOS asks for Coral and not for your terminal:
+
+```sh
+open -n ~/Applications/Coral.app --args permission
+```
+
+Then open System Settings > Privacy & Security > System & App Protection Override, select Coral,
+choose LuLu as the app it may make requests to, and set it to At Any Time. Coral never asks for
+access to all apps. Without this permission Coral does not press buttons.
+
+### 8. Notifications
+
+```sh
+open -n ~/Applications/Coral.app --args notify on
+```
+
+Allow notifications when macOS asks. Coral notifies you when it stops itself, loses its
+permission, cannot reach the judge, sees LuLu restart or cannot load your policy.
+
+### 9. Check
+
+```sh
+coral status
+coral doctor
+```
+
+If `status` or `doctor` still reports the permission as missing or unknown after you granted it,
+restart the listener, wait a few seconds and check again:
+
+```sh
+launchctl kickstart -k gui/$(id -u)/com.shi-on.coral.listener
+```
+
+`doctor` checks LuLu (including that passive mode is off), the policy, the background job, the app
+signature, the permission, notifications, and one live judge call. Fix every `problem:` line before
+you switch Coral on.
+
+### 10. Switch on
 
 ```sh
 coral listen on
-coral doctor
 coral status
 ```
 
-`doctor` checks LuLu (including that passive mode is off), the policy, the
-background job, the app signature, the permission, notifications, and one live
-judge call. Fix anything it reports as a `problem:` before you rely on Coral.
-`status` shows the switch, open alerts with their reasons, and the listener state.
+## Updating
+
+```sh
+cd coral
+git pull
+swift build -c release
+.build/release/coral install
+coral status
+coral doctor
+```
+
+An update keeps your policy, your records and the switch as they were. If `doctor` reports the
+permission as missing afterwards, grant it again (step 7).
 
 ## Switching off
 
@@ -157,13 +292,18 @@ replaces the last good one, and Coral does not press until it loads again.
 ## Removal
 
 ```sh
+coral listen off
 coral uninstall
 ```
 
-Uninstall removes the background job and the `~/.local/bin/coral` link, and prints
-that the policy and ledger are kept. The app bundle stays: delete
-`~/Applications/Coral.app` yourself if you want it gone, along with the policy and
-data files below if you want those gone too.
+Uninstall removes the background job and the `~/.local/bin/coral` link, and keeps the policy and
+ledger. To remove the rest, delete `~/Applications/Coral.app`, `~/.config/coral`,
+`~/Library/Application Support/Coral` and `~/Library/Logs/Coral`, and remove Coral under System &
+App Protection Override. If install moved an older Coral aside, rename `~/.local/bin/coral.older`
+back to `coral`.
+
+Rules that Coral's presses saved stay in LuLu. Delete the ones you do not want in LuLu's Rules
+window. From then on you answer LuLu's alerts yourself again.
 
 ## When the screen is locked
 
@@ -174,8 +314,10 @@ screen has been locked. Right after you unlock, Coral checks alerts at once.
 
 ## Policy in brief
 
-The policy is TOML at `~/.config/coral/policy.toml`; see
-[policy/example.toml](policy/example.toml) for a commented starting point. Unsafe
+The policy is one TOML file, yours, at `~/.config/coral/policy.toml`. **[docs/policy.md](docs/policy.md)
+is the guide:** how a decision is made, every key, recipes, trying it, moving it to another Mac and
+going back. `coral policy init` writes the commented [starter](policy/example.toml),
+`coral policy check` says what a file does, and `coral policy use <file>` puts one in place. Unsafe
 input and unverified programs are refused before anything else. Then, in order:
 policy blocks that name a program or signer; a Block you recorded for exactly this
 connection; priority allows; general policy blocks; other policy allows; an Allow
@@ -203,31 +345,31 @@ the connection is judged again each day.
 - `coral allow ID…` / `coral block ID…` — record your decision for a connection;
   `allow` is refused when the policy blocks it
 - `coral undo ID` — remove your recorded decision (it deletes no LuLu rule)
+- `coral policy path|init|check|use` — find, start, check and replace your policy
 - `coral judge … [--json]` — ask what the judge path would decide; presses nothing
 - `coral rules list [FILTER] [--json]` — read LuLu's rules
 - `coral install` / `coral uninstall` — install or remove the app and background job
 - `coral --version`, `coral --help`
 
 `install` also accepts `--app <path>`, `--data-dir <path>` and `--no-link`, to install
-a version under test beside the one in use.
+a version under test beside the one in use. The installed program knows its own app and
+data folder, so its commands need neither option.
+
+Only `Coral.app` gets the `~/.local/bin/coral` link. An older Coral program found there
+is moved aside to `coral.older`; any other program is left alone and `install` stops.
 
 ## Files
 
 | Path | Use |
 |---|---|
-| `~/.config/coral/policy.toml` | Your policy. Coral never overwrites it |
+| `~/.config/coral/policy.toml` | Your policy. Only `coral policy use` replaces it, and keeps the one before |
 | `~/Library/Application Support/Coral/` | `coral.db` (ledger and switch), `listen-log.jsonl`, `listen-status.json`, `listen-stopped.json`, `press-journal.json`, `listen.lock` |
+| `com.shi-on.coral.press.lock` in your temporary folder | Lets one press run at a time for you, across installations |
 | `~/Library/Logs/Coral/listen.log` | Diagnostics, 5 MB, one old file kept |
 | `~/Applications/Coral.app`, `~/.local/bin/coral` | The app, and a link to its binary |
 | `/Library/Objective-See/LuLu/rules.plist` | LuLu's rules. Read only |
 
 `--data-dir <path>` moves Coral's own folder and log elsewhere.
-
-## Out of scope
-
-Coral does not review LuLu's passive-mode blocks, edit or replace LuLu's rules file,
-restart LuLu, or run as root. There is no menu bar app or settings window, and no
-App Store version.
 
 ## Reporting problems and security issues
 
@@ -243,3 +385,8 @@ Coral is provided as is, without warranty of any kind. An automated Allow can le
 program reach a host you would rather it could not, and an automated Block can stop a
 program you need. Keep `on_undecided = "leave"` if you would rather answer the unsure
 cases yourself.
+
+## License
+
+[MIT](LICENSE), Copyright (c) 2026 SHi-ON. The packages Coral is built with are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the installed app carries their license texts.
