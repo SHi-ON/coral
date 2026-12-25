@@ -1,5 +1,8 @@
 # Working on Coral
 
+This file is for changing Coral's source. Operating an installed Coral is described in
+[SKILL.md](SKILL.md).
+
 Read `docs/spec-core.md` and `docs/spec-live.md`, and the matching cases in
 `docs/test-cases-core.md` and `docs/test-cases-live.md`, before changing behavior.
 The specs are the source for what Coral does. If code and spec disagree, fix the
@@ -10,16 +13,32 @@ spec first, then the code.
 Checks for every change:
 
 ```sh
-swift format lint --strict -r Sources Tests Package.swift
-swift build -c release
+swift format lint --strict -r Sources Tests Tools Package.swift
+swift build -c release --only-use-versions-from-resolved-file
 swift test --filter <suite>
+swift Tools/Release.swift audit origin/main HEAD
 ```
 
-The suite is named after the file under test. CI runs the same checks on pull
-requests and `main`, on the `xcode-27` runner with Xcode 27.3, with a read-only
-token, and cancels older runs.
+The suite is named after the file under test. Run the focused suites while you work, and the whole
+set one test at a time before a change lands, as CI does:
+
+```sh
+swift test --no-parallel --only-use-versions-from-resolved-file
+```
+
+Timed tests can fail on a small or busy machine when tests run side by side. For changes to
+packaging or release checks, also run `swift Tools/Release.swift self-test` and, after a release
+build, `swift Tools/Release.swift preview`.
+
+CI (`.github/workflows/ci.yml`) runs on pull requests, on `main`, by hand and as the first step of
+a release, on the `xcode-27` runner with Xcode 27.3 and a read-only token. A newer push cancels
+the older run of a pull request or branch.
 
 Build and test need macOS 27.0. Pressing buttons needs macOS 27.3.
+
+CI has no LuLu, no permissions and no signing identity. A green run says nothing about macOS
+permissions, the background job or real alerts. Those need the live cases in
+`docs/test-cases-live.md`, run by the owner of a Mac. Do not mark them done from a test run.
 
 ## Layout
 
@@ -31,9 +50,11 @@ Build and test need macOS 27.0. Pressing buttons needs macOS 27.3.
 | `Sources/CoralTestSupport/` | Fakes for the protocols in CoralCore |
 | `Tests/CoralCoreTests/`, `Tests/CoralMacTests/` | Tests |
 | `Tests/Fixtures/` | Invented fixtures: policy files, LuLu rules, gateway |
+| `Tools/Release.swift` | Version audit, source archive and release checks |
+| `SKILL.md` | How an agent operates an installed Coral |
 | `docs/` | `policy.md` (the owner's guide; its `toml` examples are tested), `spec-core.md`, `spec-live.md`, `test-cases-core.md`, `test-cases-live.md` |
 | `policy/example.toml` | Commented starter policy with neutral, made-up programs; the same text as `StarterPolicy.swift` |
-| `Package.swift`, `Package.resolved`, `.swift-format`, `.github/workflows/ci.yml` | Package, pins, format, CI |
+| `Package.swift`, `Package.resolved`, `.swift-format`, `.github/workflows/` | Package, pins, format, CI and release |
 
 Protocols with fakes: `WindowDriver`, `ProgramVerifier`, `RulesSource`, `Judge`,
 `NameResolver`, `LedgerStore`, `Journal`, `Notifier`, `SessionState`. Time in
@@ -78,9 +99,16 @@ A change that breaks one of these is wrong even if its tests pass.
 - One language: Swift 6 language mode everywhere, tools and tests included.
   No shell scripts, no other language, no Xcode project. Swift Package Manager
   only.
-- The version lives only in `Sources/CoralCore/Version.swift`. It starts at
-  0.2.0, every commit raises PATCH, and the release is 0.3.0. Do not copy the
-  version anywhere else.
+- The version lives only in `Sources/CoralCore/Version.swift`. Every commit raises
+  PATCH in the same commit. A release raises MINOR, resets PATCH to 0 and adds its
+  changelog entry and notes. CI checks every new commit. Do not copy the version
+  anywhere else.
+- Releases are `vMAJOR.MINOR.0` tags only. A published tag is never moved or
+  deleted; a repository rule for `v*` tags limits who can create them and refuses
+  updates and deletion.
+- A change to a pin (`Package.resolved`, an action's commit SHA, the runner or the
+  Xcode version) is reviewed as a change of its own. Try a newer toolchain on a
+  branch before changing the runner or the documented minimum.
 - `Package.swift`, `Package.resolved`, `Version.swift`, the shared types in
   CoralCore, and the command list are changed only while integrating, one item
   after the other. One commit per item.
