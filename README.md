@@ -1,14 +1,43 @@
 # Coral
 
+```sh
+brew install aureuma/coral/coral
+```
+
+**This command does not work yet.** Coral has no release and the tap has no formula. Until then,
+[build from source](#install-from-source).
+
 Coral answers the connection alerts of the [LuLu](https://github.com/objective-see/LuLu)
 firewall by itself, for the owner of the Mac. It reads a LuLu alert, checks which
 program is really asking, applies your policy, asks an AI judge when the policy has
-no answer, presses Allow or Block, and proves the result from the rules LuLu saves.
+no answer, presses Allow or Block, and checks the result against the rules LuLu saves.
 If a result does not match what Coral meant to do, Coral stops itself until you turn
 it on again.
 
 **Coral answers a firewall on your behalf, so read [Risks and limits](#risks-and-limits) first.**
-It is young software without a release yet. It installs switched off.
+It is young software. It installs switched off.
+
+## Install with Homebrew
+
+First check the [requirements](#requirements) and have your
+[signing certificate](#signing-certificate) ready. Homebrew builds the command line tool from
+source. It does not install, authorize or start the app that answers alerts. That is a second
+step, which you run yourself as the logged-in user:
+
+```sh
+brew install aureuma/coral/coral
+brew_cli="$(brew --prefix aureuma/coral/coral)/bin/coral"
+"$brew_cli" install --no-link
+app="$HOME/Applications/Coral.app"
+installed="$app/Contents/MacOS/coral"
+"$installed" --version
+"$installed" status --json
+```
+
+The full name `aureuma/coral/coral` tells Homebrew to trust this one formula from
+[the tap](https://github.com/Aureuma/homebrew-coral). Then continue with the
+[judge](#1-the-judge). In the rest of this file, `"$installed"` is the program inside the app.
+Use it by its full path, because a `coral` found through `PATH` may be older.
 
 Coral is written in Swift. It is a background listener with no window of its own.
 For one ordinary alert that nobody is touching, it is designed to press the button
@@ -36,8 +65,8 @@ There is no menu bar app or settings window, and no App Store version.
 - An Apple silicon Mac with macOS 27.3 or later. The code builds and its tests run on macOS 27.0,
   but Coral presses buttons only on 27.3 or later, because the per-app permission it needs exists
   only there
-- Xcode 27.3 (Swift tools 6.4), for building
-- A code signing certificate in your keychain (a free Apple ID is enough)
+- The full Xcode 27.3 (Swift tools 6.4), for building
+- An Apple Development certificate with its private key in your keychain
 - LuLu 4.6.0, running with passive mode off (LuLu shows no alerts in passive mode)
 - The `omp` command, signed in to a model provider, with a model for its `judge` role
 
@@ -83,6 +112,7 @@ Two cases are worth knowing:
 
 ## What is sent to the judge, and what never leaves the Mac
 
+This also happens while Coral is switched off, because it still works out what it would do.
 Coral sends to the judge, through `omp`, only these fields:
 
 - the program name
@@ -112,15 +142,14 @@ Everything else Coral writes stays on your Mac: the policy, the ledger and recor
 the press journal, and the diagnostic log listed under [Files](#files). Coral reads
 LuLu's rules file but never writes it.
 
-## Setup
+## Signing certificate
 
-Do these steps in order, in Terminal.
-
-### 1. Xcode
+Coral is signed on your Mac with your own certificate, so that macOS can tell it apart from
+other programs and keep its permission across updates.
 
 Install Xcode 27.3 from the App Store or from
-[Apple's developer downloads](https://developer.apple.com/download/all/), open it once, then
-select it and check the version:
+[Apple's developer downloads](https://developer.apple.com/download/all/), open it once, select it
+and check the version:
 
 ```sh
 sudo xcode-select -s /Applications/Xcode.app
@@ -128,58 +157,57 @@ swift --version
 ```
 
 Use your Xcode's path if it is not `/Applications/Xcode.app`. `swift --version` must report 6.4
-or later.
-
-### 2. A signing certificate
-
-In Xcode, open Settings > Accounts, add your Apple ID, choose Manage Certificates and add an
-Apple Development certificate. Then check that macOS sees it:
+or later. Then, in Xcode, open Settings > Accounts, add your Apple ID, choose Manage Certificates
+and add an Apple Development certificate. A free Personal Team works for local use. Check that
+macOS sees it:
 
 ```sh
 security find-identity -v -p codesigning
 ```
 
-It must list at least one valid identity. Install signs the app with the first one listed.
+At least one valid `Apple Development:` identity must be listed. If you have certificates of more
+than one team, the first install stops and lists them, and you choose one by its 40-character
+fingerprint:
 
-Without a certificate, install still finishes, warns, and signs the app ad hoc. Such a build never
-presses anything, and `coral doctor` reports it. Add the certificate and run install again.
+```sh
+"$brew_cli" install --no-link --signing-identity <fingerprint>
+```
 
-### 3. Get the code
+Later installs keep the team of the installed app. When a certificate expires, create a new one in
+the same team and install again.
+
+If install warns that it signed the app ad hoc, stop the setup: such a build never presses
+anything. Fix the certificate and run install again. Install refuses to replace a signed app with
+one of another team or with an ad hoc one, and leaves the old app and its background job in place. To replace it
+anyway, back it up, run `"$installed" uninstall`, move the app away and install again.
+
+## Install from source
+
+Use this until the Homebrew command works, or if you do not use Homebrew.
 
 ```sh
 git clone https://github.com/Aureuma/coral.git
 cd coral
-```
-
-Run the next two steps from this folder.
-
-### 4. Build
-
-```sh
-swift build -c release
-```
-
-### 5. Install
-
-```sh
+swift build -c release --only-use-versions-from-resolved-file
 .build/release/coral install
+app="$HOME/Applications/Coral.app"
+installed="$app/Contents/MacOS/coral"
+"$installed" --version
+"$installed" status --json
 ```
 
-Install writes the starter policy if you do not have one yet (it never overwrites an existing
-policy), builds and signs `~/Applications/Coral.app`, links `~/.local/bin/coral` to its binary,
-and registers the background listener (`com.shi-on.coral.listener`). If macOS asks you to approve
-the background job, approve it in System Settings > General > Login Items. A new installation
-starts switched off. An update keeps the switch as it was.
+This also links `~/.local/bin/coral` to the installed program; `--no-link` leaves it out. macOS
+does not search `~/.local/bin` by default, so add it to your `PATH` if you want to type `coral`.
+With several teams, add `--signing-identity <fingerprint>` to the install line.
 
-macOS does not search `~/.local/bin` by default. Add it to your `PATH`:
+## Setup
 
-```sh
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
-source ~/.zshrc
-coral --version
-```
+Install writes the starter policy if you do not have one (it never overwrites a policy), builds
+and signs `~/Applications/Coral.app` and registers the background listener
+(`com.shi-on.coral.listener`). If macOS asks you to approve the background job, approve it in
+System Settings > General > Login Items. A new installation starts switched off.
 
-### 6. The judge
+### 1. The judge
 
 Coral asks its judge through [omp](https://omp.sh). Install it and sign in to any model provider
 it supports:
@@ -204,7 +232,7 @@ Use a model of a provider you signed in to. `omp models --kind all` lists the mo
 describes the judge role. A provider may charge for use.
 
 The background listener searches only `/opt/homebrew/bin`, `/usr/bin` and `/bin`. If
-`command -v omp` printed another place, name it in your policy (`coral policy path`), at the end
+`command -v omp` printed another place, name it in your policy (`"$installed" policy path`), at the end
 of the file:
 
 ```toml
@@ -212,78 +240,122 @@ of the file:
 omp = "~/.local/bin/omp"
 ```
 
-Then make the policy yours ([docs/policy.md](docs/policy.md)) and run `coral policy check`. The
+Then make the policy yours ([docs/policy.md](docs/policy.md)) and run `"$installed" policy check`. The
 starter has `on_undecided = "leave"`: when nobody gives a clear answer, Coral leaves the alert
-open for you. If you already have a policy from another Mac, run `coral policy use <file>`.
+open for you. If you already have a policy from another Mac, run `"$installed" policy use <file>`.
 
-### 7. Permission, for LuLu only
+### 2. Permission, for LuLu only
 
 Ask through the app, so that macOS asks for Coral and not for your terminal:
 
 ```sh
-open -n ~/Applications/Coral.app --args permission
+open -n "$app" --args permission
 ```
 
 Then open System Settings > Privacy & Security > System & App Protection Override, select Coral,
 choose LuLu as the app it may make requests to, and set it to At Any Time. Coral never asks for
 access to all apps. Without this permission Coral does not press buttons.
 
-### 8. Notifications
+### 3. Notifications
 
 ```sh
-open -n ~/Applications/Coral.app --args notify on
+open -n "$app" --args notify on
 ```
 
 Allow notifications when macOS asks. Coral notifies you when it stops itself, loses its
 permission, cannot reach the judge, sees LuLu restart or cannot load your policy.
 
-### 9. Check
+### 4. Check
 
 ```sh
-coral status
-coral doctor
+"$installed" status
+"$installed" doctor
 ```
 
-If `status` or `doctor` still reports the permission as missing or unknown after you granted it,
-restart the listener, wait a few seconds and check again:
+`doctor` checks LuLu (including that passive mode is off), the policy, the background job, the app
+signature, the permission, notifications, and one live judge call, which sends a test question to
+your model provider. Fix every `problem:` line before you switch Coral on. If `status` or `doctor`
+still reports the permission as missing or unknown after you granted it, restart the listener,
+wait a few seconds and check again:
 
 ```sh
 launchctl kickstart -k gui/$(id -u)/com.shi-on.coral.listener
 ```
 
-`doctor` checks LuLu (including that passive mode is off), the policy, the background job, the app
-signature, the permission, notifications, and one live judge call. Fix every `problem:` line before
-you switch Coral on.
-
-### 10. Switch on
+### 5. Switch on
 
 ```sh
-coral listen on
-coral status
+"$installed" listen on
+"$installed" status
 ```
 
 ## Updating
 
+`brew upgrade` alone leaves the old app running. Update in this order.
+
+First note whether Coral is on and whether it has stopped itself, then switch it off:
+
 ```sh
-cd coral
-git pull
-swift build -c release
-.build/release/coral install
-coral status
-coral doctor
+"$installed" status --json
+"$installed" listen off
+"$installed" status --json
 ```
 
-An update keeps your policy, your records and the switch as they were. If `doctor` reports the
-permission as missing afterwards, grant it again (step 7).
+Continue when `switch_on` is `false` and `journal.intent` is `false`. An outstanding press or a
+damaged journal has to be settled first.
+
+Back up the app, the policy and Coral's records to a private folder:
+
+```sh
+data="$HOME/Library/Application Support/Coral"
+backup="$(mktemp -d "$HOME/coral-backup.XXXXXX")"
+ditto "$app" "$backup/Coral.app"
+ditto "$HOME/.config/coral" "$backup/config"
+ditto "$data" "$backup/data"
+ditto "$HOME/Library/Logs/Coral" "$backup/logs"
+sqlite3 "$data/coral.db" ".backup '$backup/coral.db'"
+sqlite3 "$backup/coral.db" 'PRAGMA integrity_check'
+```
+
+The last command must print `ok`. To restore the database, use the `coral.db` made by `sqlite3`,
+not the copy inside `data`, and never put old records back over newer decisions.
+
+Then update and install:
+
+```sh
+brew update
+brew upgrade aureuma/coral/coral
+brew_cli="$(brew --prefix aureuma/coral/coral)/bin/coral"
+"$brew_cli" install --no-link
+```
+
+For a source install, run `git pull`, build as above and run `.build/release/coral install`.
+
+Compare before you switch on again:
+
+```sh
+"$brew_cli" --version
+"$installed" --version
+codesign --verify --strict --deep "$app"
+"$installed" status --json
+"$installed" policy check
+"$installed" doctor
+```
+
+The two versions must match (for a source install, compare `.build/release/coral --version`), the
+listener must be running and the policy must load. If `doctor` reports the permission as missing,
+[grant it again](#2-permission-for-lulu-only). An update keeps the policy, the records, the switch
+and a saved stop. Switch Coral on again only if it was on before and everything checks out. If it
+had stopped itself, find out why first; never clear a stop just to finish an update.
 
 ## Switching off
 
 ```sh
-coral listen off
+"$installed" listen off
 ```
 
 There is one switch and no pause. Switched off, Coral still reads alerts and records
-what it would have done, but it presses nothing and opens nothing. `coral listen check`
+what it would have done, but it presses nothing and opens nothing. `listen check`
 is read-only: it reports what Coral would do and changes nothing.
 
 Editing the policy never turns Coral on or off. A policy that does not load never
@@ -291,19 +363,40 @@ replaces the last good one, and Coral does not press until it loads again.
 
 ## Removal
 
+Switch off and check that `switch_on` and `journal.intent` are both `false`. Then uninstall with
+the installed program and check that the background job is gone:
+
 ```sh
-coral listen off
-coral uninstall
+"$installed" listen off
+"$installed" status --json
+"$installed" uninstall
+launchctl print "gui/$(id -u)/com.shi-on.coral.listener"
 ```
 
-Uninstall removes the background job and the `~/.local/bin/coral` link, and keeps the policy and
-ledger. To remove the rest, delete `~/Applications/Coral.app`, `~/.config/coral`,
-`~/Library/Application Support/Coral` and `~/Library/Logs/Coral`, and remove Coral under System &
-App Protection Override. If install moved an older Coral aside, rename `~/.local/bin/coral.older`
-back to `coral`.
+The last command should say that it could not find the service. Remove any Coral entry left in
+System Settings > General > Login Items. Then remove the Homebrew copy and, if you want, the tap:
+
+```sh
+brew uninstall aureuma/coral/coral
+brew untap aureuma/coral
+```
+
+If you removed the Homebrew package first, the copy inside the app still works for these steps.
+Uninstall removes the background job and a `~/.local/bin/coral` link to Coral. It leaves other
+files alone and keeps the app, the policy and the records.
+
+The rest is your choice. Delete `~/Applications/Coral.app` and remove Coral under System & App
+Protection Override. Delete `~/.config/coral`, `~/Library/Application Support/Coral` and
+`~/Library/Logs/Coral` only if you no longer want your policy and history. If an install moved an
+older program aside, you can rename `~/.local/bin/coral.older` back to `coral`.
 
 Rules that Coral's presses saved stay in LuLu. Delete the ones you do not want in LuLu's Rules
 window. From then on you answer LuLu's alerts yourself again.
+
+## For agents
+
+[SKILL.md](SKILL.md) tells an AI agent how to inspect and operate an installed Coral safely. Read
+it before you copy it into your agent's skill directory.
 
 ## When the screen is locked
 
@@ -335,6 +428,8 @@ the connection is judged again each day.
 
 ## Commands
 
+`coral` below stands for the installed program, `"$installed"`.
+
 - `coral listen` — run the listener (normally started by macOS)
 - `coral listen on|off|check` — the switch; `check` changes nothing
 - `coral permission` — ask for access to LuLu only
@@ -351,8 +446,9 @@ the connection is judged again each day.
 - `coral install` / `coral uninstall` — install or remove the app and background job
 - `coral --version`, `coral --help`
 
-`install` also accepts `--app <path>`, `--data-dir <path>` and `--no-link`, to install
-a version under test beside the one in use. The installed program knows its own app and
+`install` also accepts `--signing-identity <fingerprint>`, and `--app <path>`, `--data-dir <path>`
+and `--no-link` to install a version under test beside the one in use. `--data-dir` moves Coral's
+records, not the policy: every installation reads the same one. The installed program knows its own app and
 data folder, so its commands need neither option.
 
 Only `Coral.app` gets the `~/.local/bin/coral` link. An older Coral program found there
