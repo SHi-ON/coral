@@ -59,8 +59,8 @@ Also run the fixtures in `Tests/Fixtures/`; they are the combined cases.
 
 | Id | Entry | Program | Expected |
 |---|---|---|---|
-| C3.1 | block `/Applications/Scribe.app`, hosts `scribe.example` | helper in the bundle; the bundle itself | B |
-| C3.2 | same | `/Applications/Scribe.app2/…`; other host; other program | — |
+| C3.1 | block `/Applications/Quillmark.app`, hosts `quillmark.example` | helper in the bundle; the bundle itself | B |
+| C3.2 | same | `/Applications/Quillmark.app2/…`; other host; other program | — |
 | C3.3 | block `/Applications/Scribe.app`; allow `/tmp/GoodApp/` | `/applications/scribe.app/…` | B |
 | C3.4 | same | `/tmp/GoodApp/prog`; `/tmp/goodapp/prog` | A; — |
 | C3.5 | allow `~/Development/builds/app-*/` | `…/builds/app-runtime/x/target/debug/y` | A |
@@ -307,7 +307,7 @@ Also run the fixtures in `Tests/Fixtures/`; they are the combined cases.
 | C14.3 | long body or title | 240 or 60 characters with `…` |
 | C14.4 | outside the app, or not authorized | no delivery, no prompt; `notify on` outside the app errors |
 | C14.5 | program name or path with ANSI escapes, U+202E, U+200B, U+2066, U+FEFF | stripped from all output |
-| C14.6 | command needing the policy, none there | exit 1, names `coral install` |
+| C14.6 | command needing the policy, `judge` included, none there | exit 1, names `coral install` |
 | C14.7 | `listen on`, `listen off` | prints the state; only the database switch changes; `on` removes the stop file |
 | C14.8 | `allow` of a policy-blocked entry | exit 1 "refused", ledger unchanged |
 | C14.9 | `allow`, `block` of a left entry | recorded, source owner; left alert reopens |
@@ -333,11 +333,11 @@ Also run the fixtures in `Tests/Fixtures/`; they are the combined cases.
 | C14.29 | install with `--app`, `--data-dir`, `--no-link` | the installation in use is untouched |
 | C14.30 | ad hoc signature, switched on | acting refused and reported |
 | C14.31 | one notification per occurrence: permission lost, stopped, judge outage, LuLu restart, policy refused | exactly one each |
-| C14.32 | record lines | typed fields; bad lines skipped when read; rotation at 5 MB keeps one old file |
+| C14.32 | record lines | typed fields; rotation at 5 MB keeps one old file |
 | C14.33 | `uninstall` | job and link removed, policy and ledger kept |
 | C14.34 | `--version` | `coral ` and the version in `Version.swift` |
 | C14.35 | `block` of a connection a policy allow covers | recorded; the next decision blocks |
-| C14.36 | removed commands (`pending`, `review`, `rules recent`, `rules show`, `pause`, `resume`, `listen permission`) | usage error, exit 2 |
+| C14.36 | removed commands (`pending`, `review`, `rules recent`, `rules show`, `pause`, `resume`, `listen permission`) | usage error, exit 64 |
 | C14.37 | data folder files | only the names of `spec-core.md` §9, private modes |
 | C14.38 | package from a fresh clone | Swift 6 mode, macOS 27.0, the four targets; pinned dependencies and committed `Package.resolved`; no other language, shell script or Xcode project; lint, release build and tests pass |
 | C14.39 | CI on a pull request and on `main`; a newer run | `xcode-27` runner, Xcode 27.3, read-only token, lint, release build, tests; older run canceled |

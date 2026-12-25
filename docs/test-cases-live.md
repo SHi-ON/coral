@@ -44,7 +44,7 @@ Cases for `spec-live.md`. They need fakes for the window list (with window ident
 | F23 | Restart between close press and confirmation, no new rule | no stop, watch continues for the rest of 120 s, alert not pressed again |
 | F24 | Window list contains the application element; a child loop; 100 000 children | read ends within 900 ms, bounded memory, window unreadable; never "gone" |
 | F25 | Closed-details alert, switched on; unparseable alert | the triangle is opened once, then read, verified and decided; unparseable: 0 presses, listed in `status`, no judge call |
-| F26 | Path struck through (Always and Expires disabled), live pid | no press with a disabled control; left with a reason |
+| F26 | Path struck through (Always and Expires disabled), live pid | no press with a disabled control; open with that reason |
 | F27 | Ended check: `EPERM`, zombie, mid-exit (path lookup fails, `kill` succeeds) | counted alive; the 75 s start again |
 | F28 | `doctor` with passive mode on; off | problem; ok |
 | F29 | Same program connects again after a confirmed permanent allow whose rule the owner deleted | the new alert is decided and pressed |
