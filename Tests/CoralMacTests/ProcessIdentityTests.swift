@@ -8,7 +8,7 @@ import Testing
 private func spawnSleep() throws -> Process {
     let child = Process()
     child.executableURL = URL(filePath: "/bin/sleep")
-    child.arguments = ["5"]
+    child.arguments = ["3600"]
     try child.run()
     return child
 }
@@ -49,6 +49,10 @@ private func spawnSleep() throws -> Process {
 @Test func deadProcessHasNoIdentityPathOrAbstime() throws {
     let table = SystemProcessTable()
     let child = try spawnSleep()
+    defer {
+        child.terminate()
+        child.waitUntilExit()
+    }
     child.terminate()
     child.waitUntilExit()
     let pid = child.processIdentifier
@@ -62,13 +66,33 @@ private func spawnSleep() throws -> Process {
     #expect(!table.hasExited(pid: getpid()))
     #expect(!table.hasExited(pid: 1))
 
-    let child = try spawnSleep()
-    let pid = child.processIdentifier
+    // Spawned without `Process`, which reaps its child on its own as soon as it ends. Only
+    // this test waits for this one, so it stays a zombie until the `waitpid` below.
+    var pid: pid_t = 0
+    var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sleep"), strdup("3600"), nil]
+    defer {
+        for argument in arguments { free(argument) }
+    }
+    try #require(posix_spawn(&pid, "/bin/sleep", nil, nil, &arguments, nil) == 0)
+    var reaped = false
+    defer {
+        if !reaped {
+            kill(pid, SIGKILL)
+            waitpid(pid, nil, 0)
+        }
+    }
     #expect(!table.hasExited(pid: pid))
-    child.terminate()
-    // Not waited for yet: running or zombie, both count as alive.
+    // SIGKILL: a spawned child inherits the spawning thread's signal mask, which may hold back
+    // SIGTERM.
+    try #require(kill(pid, SIGKILL) == 0)
+    // Returns once the child has ended, and leaves it unreaped.
+    var ended = siginfo_t()
+    try #require(waitid(P_PID, id_t(pid), &ended, WEXITED | WNOWAIT) == 0)
+    // A zombie has no path any more, and still has not exited.
+    #expect(table.path(pid: pid) == nil)
     #expect(!table.hasExited(pid: pid))
-    child.waitUntilExit()
+    try #require(waitpid(pid, nil, 0) == pid)
+    reaped = true
     #expect(table.hasExited(pid: pid))
 }
 
