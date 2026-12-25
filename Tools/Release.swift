@@ -107,11 +107,19 @@ func isCalendarDate(_ text: Substring) -> Bool {
     return formatter.string(from: date) == text
 }
 
+/// Release text that still holds a sentence nobody has confirmed is never used.
+/// `lines` is a slice of the whole file, so its indices give the line numbers.
+func refuseDrafts(_ lines: ArraySlice<Substring>, of name: String) throws {
+    guard let index = lines.firstIndex(where: { $0.contains("[DRAFT") }) else { return }
+    throw Failure("\(name) line \(index + 1) still has a draft marker [DRAFT")
+}
+
 /// The changelog's first entry and the notes of the release `tag` at `revision`.
 func notes(for tag: String, at revision: String, in repository: Repository) throws -> Notes {
     guard repository.has("CHANGELOG.md", at: revision) else { throw Failure("CHANGELOG.md is missing") }
-    let entries = try repository.file("CHANGELOG.md", at: revision)
-        .split(separator: "\n").filter { $0.hasPrefix("## ") }
+    let changelog = try repository.file("CHANGELOG.md", at: revision)
+        .split(separator: "\n", omittingEmptySubsequences: false)
+    let entries = changelog.filter { $0.hasPrefix("## ") }
     guard let top = entries.first, top.hasPrefix("## [\(tag)] - ") else {
         throw Failure("the first changelog entry is not ## [\(tag)] - YYYY-MM-DD")
     }
@@ -121,11 +129,15 @@ func notes(for tag: String, at revision: String, in repository: Repository) thro
     guard entries.filter({ $0.hasPrefix("## [\(tag)]") }).count == 1 else {
         throw Failure("the changelog has more than one entry for \(tag)")
     }
+    let start = changelog.firstIndex { $0.hasPrefix("## ") } ?? changelog.startIndex
+    let end = changelog[(start + 1)...].firstIndex { $0.hasPrefix("## ") } ?? changelog.endIndex
+    try refuseDrafts(changelog[start..<end], of: "CHANGELOG.md")
 
     let name = "docs/releases/\(tag).md"
     guard repository.has(name, at: revision) else { throw Failure("\(name) is missing") }
-    let lines = try repository.file(name, at: revision)
-        .split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+    let text = try repository.file(name, at: revision)
+    try refuseDrafts(text.split(separator: "\n", omittingEmptySubsequences: false)[...], of: name)
+    let lines = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
     let heading = "# \(tag) - "
     guard let first = lines.first, first.hasPrefix(heading),
         !first.dropFirst(heading.count).trimmingCharacters(in: .whitespaces).isEmpty
@@ -419,6 +431,14 @@ func selfTest() throws {
         (
             "unnamed notes", "does not start",
             files.merging(["docs/releases/v0.3.0.md": "# v0.3.0\n\nText.\n"]) { $1 }
+        ),
+        (
+            "draft notes", "docs/releases/v0.3.0.md line 4 still has a draft marker",
+            files.merging(["docs/releases/v0.3.0.md": text + "Ran: [DRAFT] it worked.\n"]) { $1 }
+        ),
+        (
+            "draft changelog", "CHANGELOG.md line 6 still has a draft marker",
+            files.merging(["CHANGELOG.md": changelog + "- [DRAFT, NOT YET RUN] Added.\n"]) { $1 }
         ),
     ]
     for (what, reason, contents) in broken {
