@@ -2,6 +2,11 @@ name: ci
 
 on:
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      version:
+        description: Version printed by the built and tested coral.
+        value: ${{ jobs.test.outputs.version }}
   pull_request:
   push:
     branches: [main]
@@ -9,20 +14,48 @@ on:
 permissions:
   contents: read
 
+# github.workflow is the caller's name in a reusable run, so a release never shares a group with ci.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.workflow == 'ci' }}
 
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+    outputs:
+      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - run: swift format lint --strict -r Sources Tests Package.swift
+      - run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+          swift --version
+          brew --version
+      - run: swift format lint --strict -r Sources Tests Tools Package.swift
+      # A manual or tag run has no earlier push; "0" checks the commit against its first parent.
+      - run: swift Tools/Release.swift audit "$BASE" HEAD
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '0' }}
+      - run: swift Tools/Release.swift self-test
       - run: swift build -c release --only-use-versions-from-resolved-file
       - run: swift test --no-parallel --only-use-versions-from-resolved-file
+      - id: package
+        run: |
+          swift Tools/Release.swift preview
+          (cd .build/dist && shasum -a 256 -c checksums.txt)
+          version=$(.build/release/coral --version)
+          echo "version=${version#coral }" >> "$GITHUB_OUTPUT"
+          mkdir "$RUNNER_TEMP/coral-source"
+          cp .build/dist/*-source.tar.gz .build/dist/checksums.txt "$RUNNER_TEMP/coral-source/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coral-source
+          path: ${{ runner.temp }}/coral-source
+          if-no-files-found: error
