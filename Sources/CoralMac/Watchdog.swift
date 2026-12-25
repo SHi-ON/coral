@@ -90,6 +90,10 @@ public struct WatchdogCore {
     public static let footprintLimit: UInt64 = 1024 * 1024 * 1024
     public static let checkThreadLimit = 4
     public static let healthyResetAfter: Duration = .seconds(600)
+    /// All check threads abandoned must hold this long before an exit is prepared:
+    /// four slow-but-finishing checks crossing their 10 s limit together under load
+    /// must not restart-loop the listener.
+    public static let abandonedSustain: Duration = .seconds(5)
 
     public private(set) var stallAccumulated: Duration = .zero
     public private(set) var healthyAccumulated: Duration = .zero
@@ -97,6 +101,7 @@ public struct WatchdogCore {
     private var lastTickAt: Instant?
     private var lastProgress: UInt64?
     private var preparing: WatchdogExit?
+    private var abandonedSince: Instant?
 
     public init() {}
 
@@ -108,7 +113,10 @@ public struct WatchdogCore {
         let hadBaseline = lastProgress != nil
         let changed = hadBaseline && sample.progress != lastProgress
         lastProgress = sample.progress
-        guard !sample.locked else { return .none }
+        guard !sample.locked else {
+            abandonedSince = nil
+            return .none
+        }
 
         let footprintOK = sample.footprintBytes.map { $0 <= Self.footprintLimit } ?? true
         let healthy = changed && sample.abandonedThreads < Self.checkThreadLimit && footprintOK
@@ -128,7 +136,12 @@ public struct WatchdogCore {
         }
 
         if sample.abandonedThreads >= Self.checkThreadLimit {
-            return prepare(.allCheckThreadsAbandoned, sample)
+            if let since = abandonedSince, since.duration(to: sample.now) >= Self.abandonedSustain {
+                return prepare(.allCheckThreadsAbandoned, sample)
+            }
+            if abandonedSince == nil { abandonedSince = sample.now }
+        } else {
+            abandonedSince = nil
         }
         if let footprint = sample.footprintBytes, footprint > Self.footprintLimit {
             return prepare(.memoryFootprint, sample)

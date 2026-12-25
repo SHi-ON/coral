@@ -7,8 +7,10 @@ public final class FakeLedgerStore: LedgerStore, Sendable {
 
     public struct State: Sendable {
         public var on = false
+        public var switchedOn = 0
         public var entries: [LedgerEntry] = []
         public var history: [Int64: [LedgerHistory]] = [:]
+        public var coralRules: Set<String> = []
         public var revision: Int64 = 0
         /// Another writer holds the database.
         public var busy = false
@@ -26,7 +28,15 @@ public final class FakeLedgerStore: LedgerStore, Sendable {
 
     public func setOn(_ on: Bool) throws {
         try faults.check(.write)
-        state.update { $0.on = on }
+        state.update {
+            $0.on = on
+            if on { $0.switchedOn += 1 }
+        }
+    }
+
+    public func timesSwitchedOn() throws -> Int {
+        try faults.check(.read)
+        return state.value.switchedOn
     }
 
     public func record(_ rule: LuLuRule, _ decision: Decision, at date: Date) throws -> Int64 {
@@ -44,6 +54,11 @@ public final class FakeLedgerStore: LedgerStore, Sendable {
             }
             var entry = state.entries[index]
             let old = entry
+            if !old.rule.uuid.isEmpty, old.rule.uuid != rule.uuid, old.decision.source != .owner,
+                old.applied || state.history[old.id, default: []].contains(where: \.applied)
+            {
+                state.coralRules.insert(old.rule.uuid)
+            }
             if entry.decision.source != .owner || decision.source == .owner { entry.decision = decision }
             if entry.rule.uuid != rule.uuid { entry.applied = false }
             if entry.decision != old.decision { entry.decided = date }
@@ -89,6 +104,21 @@ public final class FakeLedgerStore: LedgerStore, Sendable {
     public func ownerChoices() throws -> [OwnerChoice] {
         try faults.check(.read)
         return Self.choices(state.value)
+    }
+
+    public func coralRuleIDs() throws -> Set<String> {
+        try faults.check(.read)
+        let state = state.value
+        return state.coralRules.union(
+            state.entries.filter { entry in
+                entry.decision.source != .owner
+                    && (entry.applied || state.history[entry.id, default: []].contains(where: \.applied))
+            }.map(\.rule.uuid))
+    }
+
+    public func addCoralRule(_ ruleID: String, entry: Int64?, at date: Date) throws {
+        try faults.check(.write)
+        state.update { _ = $0.coralRules.insert(ruleID) }
     }
 
     public func removeOwnerDecision(_ id: Int64) throws {

@@ -22,6 +22,25 @@ public enum PrivateFile {
         try flushFolder(of: url)
     }
 
+    /// A new file only its user can read, or false if something is already there. A file that
+    /// could not be written completely is removed.
+    static func create(_ data: Data, at url: URL) throws -> Bool {
+        let file = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard file >= 0 else {
+            if errno == EEXIST { return false }
+            throw failure()
+        }
+        defer { close(file) }
+        do {
+            try writeAll(data, to: file)
+            try flush(file)
+        } catch {
+            unlink(url.path)
+            throw error
+        }
+        return true
+    }
+
     /// Removing a file that does not exist succeeds.
     public static func remove(_ url: URL) throws {
         if unlink(url.path) != 0 {
@@ -37,6 +56,52 @@ public enum PrivateFile {
             return try Data(contentsOf: url)
         } catch CocoaError.fileReadNoSuchFile {
             return nil
+        }
+    }
+
+    /// The policy file: nil only if there is none. It is read inside a press transaction, so anything
+    /// that could block or never end is refused: it must be a regular file below `policyLimit` bytes.
+    public static func readPolicy(_ url: URL) throws -> Data? {
+        let file = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else {
+            if errno == ENOENT { return nil }
+            throw failure()
+        }
+        defer { close(file) }
+        var status = stat()
+        guard fstat(file, &status) == 0 else { throw failure() }
+        guard status.st_mode & S_IFMT == S_IFREG else { throw PolicyUnreadable.notRegular }
+        guard status.st_size < policyLimit else { throw PolicyUnreadable.tooLarge }
+        // One byte more than its size shows a file that grew meanwhile.
+        var data = Data(count: Int(status.st_size) + 1)
+        var length = 0
+        while length < data.count {
+            let count = data.withUnsafeMutableBytes {
+                Darwin.read(file, $0.baseAddress! + length, $0.count - length)
+            }
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw failure()
+            }
+            length += count
+        }
+        guard length <= Int(status.st_size) else { throw PolicyUnreadable.changing }
+        data.count = length
+        return data
+    }
+
+    private static let policyLimit = 1 << 20
+
+    private enum PolicyUnreadable: Error, CustomStringConvertible {
+        case notRegular, tooLarge, changing
+
+        var description: String {
+            switch self {
+            case .notRegular: "the policy file is not a regular file"
+            case .tooLarge: "the policy file is 1 MiB or larger"
+            case .changing: "the policy file grew while it was read"
+            }
         }
     }
 
@@ -125,7 +190,6 @@ extension LeftReason {
         case .switchedOff: "Coral is switched off"
         case .noEndpoint: "the alert shows neither a name nor an address"
         case .ownerRule(let reason): reason
-        case .controlRefused(let reason): reason
         case .processChanged: "another process now has this process id"
         case .unclearTwin: "which of two identical alerts was pressed is unclear"
         }
@@ -249,6 +313,7 @@ public struct LogRecord: Hashable, Sendable, Codable {
         ip = snapshot?.endpoint.address.map { DisplayText.clean($0) }
         port = snapshot?.endpoint.port
         pid = snapshot?.pid
+        ruleUUID = record.causedRuleID
         savedRuleUUID = record.savedRuleID
         ledgerID = record.ledgerID
         scores = decision?.scores

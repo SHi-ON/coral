@@ -52,12 +52,17 @@ public final class FakeJudge: Judge {
         public var other = JudgeOutcome.scores(
             Scores(telemetry: 0.05, forbidden: 0.05, expected: 0.9, known: 0.95))
         public var asked: [[JudgeQuery]] = []
+        public var prepared = 0
     }
 
     public let faults: Faults<Call>
     public let state = Locked(State())
 
     public init(clock: FakeClock) { faults = Faults(clock: clock) }
+
+    public func prepare() async {
+        state.update { $0.prepared += 1 }
+    }
 
     public func judge(_ queries: [JudgeQuery]) async -> [JudgeOutcome] {
         state.update { $0.asked.append(queries) }

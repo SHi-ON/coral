@@ -4,9 +4,9 @@ import Foundation
 
 /// `coral listen` with no subcommand: run the listener. The background job starts it this way.
 ///
-/// One listener runs through the flock (a second waits; if the lock file cannot be opened,
-/// exit). SIGTERM finishes an outstanding press confirmation attempt, writes nothing else,
-/// and ends the judge gateway.
+/// One listener through the flock (a second waits; if the lock file cannot be opened, exit).
+/// SIGTERM finishes an outstanding press confirmation attempt, writes nothing else, and ends
+/// the judge gateway.
 struct ListenRun: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "listen",

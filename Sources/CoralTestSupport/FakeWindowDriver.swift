@@ -89,8 +89,11 @@ public final class FakeWindowDriver: WindowDriver, Sendable {
     }
 
     /// A fault is an `AXPress` error after the press was sent; whether it landed is `closesOnPress`.
-    public func press(_ action: RuleAction, in window: WindowToken) -> PressAttempt {
+    public func press(
+        _ action: RuleAction, in window: WindowToken, unless refusal: () -> String?
+    ) -> PressAttempt {
         let error = faults.enterBlocking(.press)
+        if let why = refusal() { return .changed(why) }
         state.update {
             $0.changes.append(.press(action, window))
             if $0.closesOnPress { $0.windows.removeAll { $0.window == window } }

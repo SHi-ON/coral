@@ -10,10 +10,12 @@ public struct RecoveredPress: Hashable, Sendable {
     public var program: Program?
     public var endpoint: Endpoint
     public var duration: RuleDuration
+    /// The rule to keep as Coral's own: set only if the journal says no owner decided the press.
+    public var causedRuleID: String?
 
     public init(
         operation: String, action: RuleAction, savedRuleID: String, ledgerID: Int64?,
-        program: Program?, endpoint: Endpoint, duration: RuleDuration
+        program: Program?, endpoint: Endpoint, duration: RuleDuration, causedRuleID: String? = nil
     ) {
         self.operation = operation
         self.action = action
@@ -22,6 +24,7 @@ public struct RecoveredPress: Hashable, Sendable {
         self.program = program
         self.endpoint = endpoint
         self.duration = duration
+        self.causedRuleID = causedRuleID
     }
 }
 
@@ -58,34 +61,40 @@ private enum FinalOutcome {
 }
 
 /// Carries out one `PressOrder` through the nine steps of `spec-live.md` §6, and works the journal off
-/// at startup (§7.4). One listener owns it on its own queue; only one press runs at a time here as well
-/// as in `AlertBook`.
+/// at startup (§7.4). A helper of the one listener and on its queue, never shared: the listener goes on
+/// while a press waits, and only there. One press runs at a time, here as well as in `AlertBook`.
 ///
 /// Step 2 (closed details) stays with the listener: it answers the book's `openDetails` effect through
 /// the window driver. Press never opens details; a collapsed reading anywhere below aborts the press.
 /// An `Allow` (only an Allow) is recorded in the ledger before the press, not applied, and the book's
 /// record effect marks it applied after confirmation. The intent is left in the journal after a press
 /// that happened; the book retires it only after its record or stop is stored (see `retireIntent`).
-public actor Press {
-    private let windows: any WindowDriver
+public final class Press {
+    let windows: any WindowDriver
     private let verifier: any ProgramVerifier
     private let rulesSource: any RulesSource
-    private let ledger: any LedgerStore
-    private let journal: any Journal
+    let ledger: any LedgerStore
+    let journal: any Journal
     private let session: any SessionState
     private let clock: any MonotonicClock
     private let wall: any WallClock
     private let policyData: @Sendable () throws -> Data?
     private let policyHome: String
+    /// See `ListenLock.userPressLock`.
+    private let lockFile: URL
     private let makeOperation: @Sendable () -> String
     private let pid: Int32
 
+    /// What the journal held when it was last read or written.
     private var journalState = JournalState()
+    /// The journal could not be read since the last write: what is held here goes back with it.
+    private var journalLost = false
     private var pressing = false
-    /// Windows this run already pressed through the button, whatever the press then proved.
-    private var pressedWindows: Set<UInt64> = []
-    /// Rule ids Coral saved, so they never count as the owner's choices. Loaded once from the ledger.
-    private var savedRuleIDs: Set<String>?
+    /// What this run already pressed through the button, whatever the press then proved.
+    private var pressedAlerts: Set<PressedKey> = []
+    /// Operations of this run whose button was never pressed but whose intent may still be in the
+    /// journal. Their pressed mark goes with them.
+    private var unsent: Set<String> = []
 
     public init(
         windows: any WindowDriver,
@@ -98,6 +107,7 @@ public actor Press {
         wall: any WallClock,
         policyData: @escaping @Sendable () throws -> Data?,
         policyHome: String,
+        lockFile: URL,
         makeOperation: @escaping @Sendable () -> String = { UUID().uuidString },
         pid: Int32 = ProcessInfo.processInfo.processIdentifier
     ) {
@@ -111,6 +121,7 @@ public actor Press {
         self.wall = wall
         self.policyData = policyData
         self.policyHome = policyHome
+        self.lockFile = lockFile
         self.makeOperation = makeOperation
         self.pid = pid
     }
@@ -129,6 +140,10 @@ public actor Press {
         var enteredDuration = false
         var intent: PressIntent?
         var ledgerID: Int64?
+        var byOwner: Bool {
+            if case .answer(let decision, _) = order.purpose { return decision.source == .owner }
+            return false
+        }
         var beforeRules: [LuLuRule] = []
 
         var isClose: Bool {
@@ -137,14 +152,23 @@ public actor Press {
         }
     }
 
+    /// The one press lock of this user, without waiting; nil while another holds it.
+    func takeLock() -> ListenLock? { ListenLock.tryAcquire(lockFile) }
+
     /// Exactly one report per order. Nothing is changed in a window before the bind, the program check
     /// and guard G have passed; a menu that stays open reports `menuStuck` and changes nothing else.
-    public func press(_ order: PressOrder) async -> PressReport {
+    public nonisolated(nonsending) func press(_ order: PressOrder) async -> PressReport {
         guard !pressing else {
             return PressReport(ticket: order.ticket, result: .notPressed(.busy))
         }
         pressing = true
         defer { pressing = false }
+        // Held from before the first change until the result, against another installation. Whoever
+        // does not get it tries again on the next tick, and then makes every check as always.
+        guard let lock = takeLock() else {
+            return PressReport(ticket: order.ticket, result: .notPressed(.busy))
+        }
+        defer { lock.release() }
 
         let snapshot = order.snapshot
         var context = Context(
@@ -168,8 +192,8 @@ public actor Press {
         guard !snapshot.id.fingerprint.isEmpty else {
             return abortReport(&context, .refused("the details are closed"))
         }
-        guard !pressedWindows.contains(context.token.number) else {
-            return abortReport(&context, .refused("this window was already pressed"))
+        guard !pressedAlerts.contains(PressedKey(snapshot)) else {
+            return abortReport(&context, .refused("this alert was already pressed"))
         }
         guard windows.isUnchanged(lulu: context.token.lulu) else {
             return abortReport(&context, .changed("LuLu changed"))
@@ -180,8 +204,10 @@ public actor Press {
         guard loadJournal() != nil else {
             return abortReport(&context, .unavailable("the press journal is unreadable"))
         }
-        guard journalState.intent == nil else {
-            return abortReport(&context, .busy)
+        if let leaked = journalState.intent?.operation {
+            guard unsent.contains(leaked), (try? retireIntent(operation: leaked)) != nil else {
+                return abortReport(&context, .busy)
+            }
         }
 
         // 3. Program. For an ended program the ESRCH proof replaces every check of the program.
@@ -213,7 +239,7 @@ public actor Press {
         context.enteredDuration = true
         let durationResult = windows.setDuration(context.wanted, in: context.token)
         if durationResult == .menuStuck {
-            _ = windows.putBack(snapshot.duration, ifStill: context.wanted, in: context.token)
+            putDurationBack(context)
             return PressReport(ticket: order.ticket, result: .menuStuck)
         }
         if let abort = controlAbort(durationResult) {
@@ -271,13 +297,14 @@ public actor Press {
             path: context.program?.path ?? snapshot.path,
             endpoint: snapshot.endpoint, action: context.action, duration: context.wanted,
             time: wall.now, ruleIDsBefore: context.beforeRules.map(\.uuid),
-            ledgerID: context.ledgerID)
+            ledgerID: context.ledgerID, byOwner: context.byOwner)
         context.intent = intent
         var intentState = journalState
         intentState.intent = intent
         intentState.pressed.append(
             PressedMark(lulu: context.token.lulu, fingerprint: snapshot.id.fingerprint))
         guard saveJournal(intentState) else {
+            unsent.insert(intent.operation)
             // The write may have landed before its flush failed. Keep the intent when the
             // journal actually holds it, so the abort path removes it instead of leaking it.
             context.intent =
@@ -291,7 +318,7 @@ public actor Press {
         let policyHome = self.policyHome
         let coralSavedIDs: Set<String>
         do {
-            coralSavedIDs = try savedIDs()
+            coralSavedIDs = try ledger.coralRuleIDs()
         } catch {
             return abortReport(&context, .unavailable("the owner decisions are unreadable: \(error)"))
         }
@@ -319,7 +346,7 @@ public actor Press {
         case .attempt(let attempt):
             switch attempt {
             case .performed:
-                pressedWindows.insert(context.token.number)
+                pressedAlerts.insert(PressedKey(snapshot))
             case .notPerformed(let why):
                 return abortReport(&context, .refused(why))
             case .held(let activity):
@@ -339,28 +366,28 @@ public actor Press {
         return await confirmByRule(&context)
     }
 
-    /// An aborted attempt: our duration goes back only while the window still shows exactly it and the
-    /// owner is outside (the driver refuses otherwise), the scope is never widened again, and an intent
-    /// that was never pressed is removed with its pressed mark.
+    /// Puts back the duration this press set: only with a usable session, only in the very same window
+    /// and alert, and only while it still shows exactly our value; the driver also refuses while the
+    /// owner is in the window. The scope is never widened again. The switch, stop file and journal are
+    /// deliberately not asked: this is allowed right after `listen off`, because leaving the owner with
+    /// a changed duration would be worse.
+    private func putDurationBack(_ context: Context) {
+        let snapshot = context.order.snapshot
+        guard session.status() == .usable,
+            case .reading(.full(let shown)) = windows.read(context.token), shown.id == snapshot.id,
+            shown.duration == Self.shownDuration(context.wanted)
+        else { return }
+        _ = windows.putBack(snapshot.duration, ifStill: context.wanted, in: context.token)
+    }
+
+    /// An aborted attempt: our duration goes back (see `putDurationBack`), and an intent that was never
+    /// pressed is removed with its pressed mark.
     private func abortReport(_ context: inout Context, _ abort: PressAbort) -> PressReport {
-        if context.enteredDuration {
-            _ = windows.putBack(
-                context.order.snapshot.duration, ifStill: context.wanted, in: context.token)
-        }
+        if context.enteredDuration { putDurationBack(context) }
         var operation: String?
         if let intent = context.intent {
-            operation = intent.operation
-            var state = journalState
-            if state.intent?.operation == intent.operation {
-                state.intent = nil
-                let mark = PressedMark(lulu: intent.lulu, fingerprint: intent.fingerprint)
-                if let index = state.pressed.firstIndex(of: mark) {
-                    state.pressed.remove(at: index)
-                }
-                if saveJournal(state) { operation = nil }
-            } else {
-                operation = nil
-            }
+            unsent.insert(intent.operation)
+            if (try? retireIntent(operation: intent.operation)) == nil { operation = intent.operation }
         }
         return PressReport(
             ticket: context.order.ticket, result: .notPressed(abort), operation: operation,
@@ -387,7 +414,7 @@ public actor Press {
 
     /// Up to 10 seconds, every 250 ms, complete readings of LuLu's rules against the "before" ids.
     /// Conflicts are checked first, inside `RuleComparison`. A vanished window alone confirms nothing.
-    private func confirmByRule(_ context: inout Context) async -> PressReport {
+    private nonisolated(nonsending) func confirmByRule(_ context: inout Context) async -> PressReport {
         guard let intent = context.intent else {
             return abortReport(&context, .unavailable("the press intent is missing"))
         }
@@ -400,11 +427,12 @@ public actor Press {
                     rules, intent: intent, windowGone: windowIsGone(context.token))
                 {
                 case .confirmed(let ruleID):
-                    if var saved = savedRuleIDs {
-                        saved.insert(ruleID)
-                        savedRuleIDs = saved
+                    var confirmed = report(context, .confirmed(savedRuleID: ruleID))
+                    // LuLu adds no rule when an identical one exists: that one this press did not cause.
+                    if intent.byOwner != true, !intent.ruleIDsBefore.contains(ruleID) {
+                        confirmed.causedRuleID = ruleID
                     }
-                    return report(context, .confirmed(savedRuleID: ruleID))
+                    return confirmed
                 case .conflict(let why):
                     return report(context, .conflict(why))
                 case .notYet:
@@ -426,7 +454,7 @@ public actor Press {
 
     /// A running program pressed Once saves no rule and no LuLu check can prove it. The window going
     /// away is the proof; a new rule for this program is a conflict, as with any other duration.
-    private func confirmOnceAnswer(_ context: inout Context) async -> PressReport {
+    private nonisolated(nonsending) func confirmOnceAnswer(_ context: inout Context) async -> PressReport {
         guard let intent = context.intent else {
             return abortReport(&context, .unavailable("the press intent is missing"))
         }
@@ -453,7 +481,7 @@ public actor Press {
 
     /// An ended program's close: the slot is free, and the press proven, as soon as the window is
     /// gone, and after 6 seconds either way. An unproven close is watched for 120 seconds.
-    private func confirmClose(_ context: inout Context) async -> PressReport {
+    private nonisolated(nonsending) func confirmClose(_ context: inout Context) async -> PressReport {
         guard let intent = context.intent else {
             return abortReport(&context, .unavailable("the press intent is missing"))
         }
@@ -546,7 +574,7 @@ public actor Press {
         do {
             let choices = try ledger.ownerChoices()
             let rules = try rulesSource.rules()
-            let all = choices + RulesArchive.ownerChoices(rules, savedByCoral: try savedIDs())
+            let all = choices + RulesArchive.ownerChoices(rules, savedByCoral: try ledger.coralRuleIDs())
             if let why = Self.oppositeOwnerRule(
                 among: all, action: context.action, program: context.program,
                 path: snapshot.path, endpoint: snapshot.endpoint, now: wall.now)
@@ -630,16 +658,6 @@ public actor Press {
         }
     }
 
-    /// Rule ids Coral saved, from the applied ledger entries. A failure counts as unreadable, so the
-    /// press holds rather than mistaking Coral's own rule for the owner's.
-    private func savedIDs() throws -> Set<String> {
-        if let savedRuleIDs { return savedRuleIDs }
-        let loaded = Set(
-            try ledger.entries(verdict: nil, limit: Int.max).filter(\.applied).map(\.rule.uuid))
-        savedRuleIDs = loaded
-        return loaded
-    }
-
     // MARK: - The last part, inside the transaction (no await anywhere in this section)
 
     private static func finalSection(
@@ -656,7 +674,12 @@ public actor Press {
         {
             return .abort(abort)
         }
-        return .attempt(windows.press(context.action, in: context.token))
+        return .attempt(
+            windows.press(context.action, in: context.token) {
+                lastRefusal(
+                    context: context, verifier: verifier, rulesSource: rulesSource, journal: journal,
+                    session: session, policyLoader: policyLoader)
+            })
     }
 
     /// G once more: both processes' start times, paths and file stamps, LuLu's rules unchanged since
@@ -727,6 +750,44 @@ public actor Press {
         guard windows.isPermitted() else { return .changed("no permission for LuLu") }
         if let activity = windows.ownerActivity(context.token) {
             return .held(activity)
+        }
+        return nil
+    }
+
+    /// What can still change while the driver walks the window after the final guard, and is cheap
+    /// to ask again: the session, the stop file, the policy file, and for a close that the program is
+    /// still gone and no Allow rule for its path has appeared.
+    private static func lastRefusal(
+        context: Context, verifier: any ProgramVerifier, rulesSource: any RulesSource,
+        journal: any Journal, session: any SessionState, policyLoader: @Sendable () -> PolicyStatus
+    ) -> String? {
+        guard session.status() == .usable else { return "the screen is locked" }
+        do {
+            guard try journal.stopRecord() == nil else { return "Coral is stopped" }
+        } catch {
+            return "the stop file is unreadable: \(error)"
+        }
+        let policy = policyLoader()
+        guard policy.problem == nil, policy.fingerprint == context.order.ticket.policy else {
+            return "the policy changed"
+        }
+        guard context.isClose else { return nil }
+        guard verifier.hasExited(pid: context.order.snapshot.pid) else {
+            return "the program is running again"
+        }
+        do {
+            // LuLu's own Rules window is not held off by the transaction.
+            let path = LuLuPathForm.normalized(context.order.snapshot.path)
+            let before = Set(context.beforeRules)
+            if try rulesSource.rules().contains(where: {
+                !$0.disabled && $0.action == .allow && !before.contains($0)
+                    && (LuLuPathForm.normalized($0.path) == path
+                        || LuLuPathForm.normalized($0.key) == path)
+            }) {
+                return "an Allow rule for this program appeared"
+            }
+        } catch {
+            return "LuLu's rules are unreadable: \(error)"
         }
         return nil
     }
@@ -863,8 +924,29 @@ public actor Press {
             temporary: duration != .always)
     }
 
+    /// The journal file, with what is held in memory put back after it could not be read.
+    private func readJournal() throws -> JournalState {
+        do {
+            let loaded = try journal.load()
+            return journalLost ? loaded.restoring(journalState) : loaded
+        } catch {
+            journalLost = true
+            throw error
+        }
+    }
+
+    /// Why the journal cannot be read, asked on every poll.
+    public func journalProblem() -> String? {
+        do {
+            _ = try readJournal()
+            return nil
+        } catch {
+            return "\(error)"
+        }
+    }
+
     private func loadJournal() -> JournalState? {
-        guard let loaded = try? journal.load() else { return nil }
+        guard let loaded = try? readJournal() else { return nil }
         journalState = loaded
         return loaded
     }
@@ -873,6 +955,7 @@ public actor Press {
         do {
             try journal.save(state)
             journalState = state
+            journalLost = false
             return true
         } catch {
             return false
@@ -880,21 +963,36 @@ public actor Press {
     }
 
     private func mutateJournal(_ change: (inout JournalState) -> Void) throws {
-        var state = try journal.load()
+        var state: JournalState
+        do {
+            state = try readJournal()
+        } catch {
+            // It is still true, and goes back with the rest.
+            change(&journalState)
+            throw error
+        }
         let before = state
         change(&state)
-        if state != before {
+        if state != before || journalLost {
             try journal.save(state)
+            journalLost = false
         }
         journalState = state
     }
 
     // MARK: - Journal effects the listener carries out
 
-    /// Removes the intent once its result or the stop file is safely stored. Nothing else is touched.
+    /// Removes the intent once its result or the stop file is safely stored. The intent of a press
+    /// that was never sent takes its one pressed mark with it; a sent press keeps its mark.
     public func retireIntent(operation: String) throws {
+        let neverSent = unsent.contains(operation)
         try mutateJournal { state in
-            if state.intent?.operation == operation { state.intent = nil }
+            guard let intent = state.intent, intent.operation == operation else { return }
+            state.intent = nil
+            let mark = PressedMark(lulu: intent.lulu, fingerprint: intent.fingerprint)
+            if neverSent, let index = state.pressed.firstIndex(of: mark) {
+                state.pressed.remove(at: index)
+            }
         }
     }
 
@@ -957,15 +1055,24 @@ public actor Press {
         }
         let loaded: JournalState
         do {
-            loaded = try journal.load()
+            loaded = try readJournal()
         } catch {
-            journalState = JournalState()
             return PressRecovery(state: JournalState(), damaged: "\(error)")
+        }
+        if journalLost, !saveJournal(loaded) {
+            return PressRecovery(state: loaded, failure: "the press journal could not be written")
         }
         journalState = loaded
         let now = wall.now
 
-        var state = loaded
+        if let operation = loaded.intent?.operation, unsent.contains(operation) {
+            do {
+                try retireIntent(operation: operation)
+            } catch {
+                return PressRecovery(state: loaded, failure: "the press journal could not be written")
+            }
+        }
+        var state = journalState
         let keptWatches = state.watches.filter { $0.until > now }
         if keptWatches.count != state.watches.count {
             state.watches = keptWatches
@@ -1017,6 +1124,16 @@ public actor Press {
                         state: state, failure: "the ledger could not be updated: \(error)")
                 }
             }
+            // Recovery proves only a rule that was not there before the press.
+            // A journal that does not say (written before it could) claims nothing.
+            if intent.byOwner == false {
+                do {
+                    try ledger.addCoralRule(ruleID, entry: intent.ledgerID, at: now)
+                } catch {
+                    return PressRecovery(
+                        state: state, failure: "the ledger could not be updated: \(error)")
+                }
+            }
             var next = state
             next.intent = nil
             if !next.pressed.contains(mark) { next.pressed.append(mark) }
@@ -1024,17 +1141,14 @@ public actor Press {
                 return PressRecovery(
                     state: state, failure: "the press journal could not be written")
             }
-            if var saved = savedRuleIDs {
-                saved.insert(ruleID)
-                savedRuleIDs = saved
-            }
             return PressRecovery(
                 state: next,
                 completed: [
                     RecoveredPress(
                         operation: intent.operation, action: intent.action, savedRuleID: ruleID,
                         ledgerID: intent.ledgerID, program: intent.program,
-                        endpoint: intent.endpoint, duration: intent.duration)
+                        endpoint: intent.endpoint, duration: intent.duration,
+                        causedRuleID: intent.byOwner == false ? ruleID : nil)
                 ])
         case .notYet, .conflict:
             let detail: String
