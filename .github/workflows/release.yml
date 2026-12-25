@@ -1,0 +1,166 @@
+name: release
+
+# A version tag publishes. A manual run on main rehearses everything except publishing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
+  notes:
+    needs: checks
+    runs-on: xcode-27
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+      CORAL_CLI_VERSION: ${{ needs.checks.outputs.version }}
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      commit: ${{ steps.validate.outputs.commit }}
+      digest: ${{ steps.validate.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coral-source
+          path: ${{ runner.temp }}/coral-source
+      - id: validate
+        shell: bash
+        run: |
+          (cd "$RUNNER_TEMP/coral-source" && shasum -a 256 -c checksums.txt)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag=$GITHUB_REF_NAME
+            # The checkout of a tag run stores the tag without its annotation.
+            git fetch --force --no-tags origin "refs/tags/$tag:refs/tags/$tag"
+            swift Tools/Release.swift validate "$tag"
+          else
+            swift Tools/Release.swift rehearse
+            tag=v$CORAL_CLI_VERSION
+          fi
+          {
+            echo "tag=$tag"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "digest=$(cut -d ' ' -f 1 "$RUNNER_TEMP/coral-source/checksums.txt")"
+          } >> "$GITHUB_OUTPUT"
+          mkdir "$RUNNER_TEMP/coral-notes"
+          cp .build/dist/title.txt .build/dist/notes.md "$RUNNER_TEMP/coral-notes/"
+          echo "Checked $tag at $(git rev-parse HEAD)." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coral-notes
+          path: ${{ runner.temp }}/coral-notes
+          if-no-files-found: error
+
+  # Holds the only write token. It runs no code from the repository.
+  publish:
+    needs: notes
+    # Skipped only for a manual rehearsal. An unprotected tag fails in validate above.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coral-source
+          path: ${{ runner.temp }}/coral-source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coral-notes
+          path: ${{ runner.temp }}/coral-notes
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: Aureuma/coral
+          TAG: ${{ needs.notes.outputs.tag }}
+          COMMIT: ${{ needs.notes.outputs.commit }}
+          DIGEST: ${{ needs.notes.outputs.digest }}
+        run: |
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          version=${TAG#v}
+          archive=coral-$version-source.tar.gz
+          source=$RUNNER_TEMP/coral-source
+          notes=$RUNNER_TEMP/coral-notes
+          title=$(cat "$notes/title.txt")
+
+          [ "$TAG" = "$GITHUB_REF_NAME" ] || fail "the checked tag $TAG is not the pushed tag"
+          [ "$(ls -A "$source")" = "$(printf '%s\n' checksums.txt "$archive" | sort)" ] ||
+            fail "the source artifact does not hold exactly $archive and checksums.txt"
+          [ "$(cat "$source/checksums.txt")" = "$DIGEST  $archive" ] || fail "checksums.txt changed"
+          (cd "$source" && sha256sum -c checksums.txt)
+
+          read -r kind object < <(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
+          [ "$kind" = tag ] || fail "$TAG is not an annotated tag on GitHub"
+          target=$(gh api "repos/$GH_REPO/git/tags/$object" --jq .object.sha)
+          [ "$target" = "$COMMIT" ] || fail "$TAG now points at $target, not the checked $COMMIT"
+
+          remedy="Delete only that release, never the tag: gh release delete $TAG --repo $GH_REPO --yes (without --cleanup-tag), then rerun: gh run rerun $GITHUB_RUN_ID --repo $GH_REPO --failed"
+
+          # Compares a release, read as JSON, and its downloaded files with this run.
+          same() {
+            [ "$(jq -r .name "$1")" = "$title" ] &&
+              [ "$(jq -r .body "$1" | tr -d '\r')" = "$(cat "$notes/notes.md")" ] &&
+              [ "$(jq -r .prerelease "$1")" = false ] &&
+              [ "$(jq -r '.assets[].name' "$1" | sort)" = "$(ls -A "$source")" ] &&
+              cmp "$2/$archive" "$source/$archive" &&
+              cmp "$2/checksums.txt" "$source/checksums.txt"
+          }
+          public() {
+            local files
+            files=$(mktemp -d)
+            gh api "repos/$GH_REPO/releases/tags/$TAG" > "$files/release.json"
+            for name in "$archive" checksums.txt; do
+              curl -fsSL --retry 5 --retry-all-errors -o "$files/$name" \
+                "https://github.com/$GH_REPO/releases/download/$TAG/$name"
+            done
+            same "$files/release.json" "$files"
+          }
+
+          # The list, unlike the lookup by tag, also shows drafts.
+          drafts=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .draft')
+          case $drafts in
+            false)
+              public || fail "the published release $TAG does not match this run; it is not overwritten. A broken release is corrected by the next minor version."
+              ;;
+            '')
+              gh release create "$TAG" --verify-tag --draft --title "$title" \
+                --notes-file "$notes/notes.md" "$source/$archive" "$source/checksums.txt" ||
+                fail "creating the draft of $TAG failed. If a draft was left behind: $remedy"
+              draft=$(mktemp -d)
+              gh release download "$TAG" --dir "$draft"
+              for name in "$archive" checksums.txt; do
+                cmp "$draft/$name" "$source/$name" || fail "$name in the draft differs from this run. $remedy"
+              done
+              gh release edit "$TAG" --draft=false --latest ||
+                fail "publishing the draft of $TAG failed. $remedy"
+              public || fail "the published release $TAG does not read back as it was made"
+              ;;
+            *)
+              fail "a draft release for $TAG already exists. $remedy"
+              ;;
+          esac
+
+          {
+            echo "Published $TAG."
+            echo "The [tap sync](https://github.com/Aureuma/homebrew-coral/actions/workflows/sync.yml) should now install version $version."
+          } >> "$GITHUB_STEP_SUMMARY"
