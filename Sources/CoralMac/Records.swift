@@ -318,7 +318,13 @@ public struct LogRecord: Hashable, Sendable, Codable {
         ledgerID = record.ledgerID
         scores = decision?.scores
         self.timings = timings
-        if case .pressed = record.outcome, let decision {
+        // Also for what was not pressed while switched off, to compare with another version.
+        let chosen =
+            switch record.outcome {
+            case .pressed, .wouldPress: decision
+            default: nil as Decision?
+            }
+        if let decision = chosen {
             switch decision.duration {
             case .always: duration = "always"
             case .once: duration = "once"

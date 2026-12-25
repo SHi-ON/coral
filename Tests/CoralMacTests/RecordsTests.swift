@@ -34,7 +34,9 @@ import Testing
         let record = Self.record(outcome)
         #expect(record.verdict == verdict)
         #expect(record.source == source)
-        #expect((record.duration == nil) == (verdict != .allow && verdict != .block))
+        var decided = verdict == .allow || verdict == .block
+        if case .wouldPress = outcome { decided = true }
+        #expect((record.duration != nil) == decided)
     }
 
     @Test("a rule the press caused is logged beside the rule that confirmed it")
