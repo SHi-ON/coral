@@ -15,11 +15,13 @@ public struct PressIntent: Hashable, Sendable, Codable {
     /// LuLu's rule ids before the press.
     public var ruleIDsBefore: [String]
     public var ledgerID: Int64?
+    /// An owner decision is pressed: the rule it saves stays the owner's.
+    public var byOwner: Bool?
 
     public init(
         operation: String, lulu: ProcessIdentity, fingerprint: String, program: Program?, path: String,
         endpoint: Endpoint, action: RuleAction, duration: RuleDuration, time: Date, ruleIDsBefore: [String],
-        ledgerID: Int64? = nil
+        ledgerID: Int64? = nil, byOwner: Bool? = nil
     ) {
         self.operation = operation
         self.lulu = lulu
@@ -32,6 +34,7 @@ public struct PressIntent: Hashable, Sendable, Codable {
         self.time = time
         self.ruleIDsBefore = ruleIDsBefore
         self.ledgerID = ledgerID
+        self.byOwner = byOwner
     }
 }
 
@@ -72,6 +75,27 @@ public struct JournalState: Hashable, Sendable, Codable {
         self.intent = intent
         self.watches = watches
         self.pressed = pressed
+    }
+}
+
+extension JournalState {
+    /// This state with what `held` has and it lacks. Identical twins give identical marks, so marks are
+    /// counted.
+    public func restoring(_ held: JournalState) -> JournalState {
+        var result = self
+        result.intent = intent ?? held.intent
+        for watch in held.watches where !watches.contains(where: { $0.operation == watch.operation }) {
+            result.watches.append(watch)
+        }
+        var there = pressed
+        for mark in held.pressed {
+            if let index = there.firstIndex(of: mark) {
+                there.remove(at: index)
+            } else {
+                result.pressed.append(mark)
+            }
+        }
+        return result
     }
 }
 

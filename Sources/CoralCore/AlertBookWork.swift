@@ -44,13 +44,17 @@ extension AlertBook {
     private func isDue(_ index: Int) -> Bool {
         let alert = entries[index]
         return alert.standing == .open && !alert.vanished && !alert.absent && alert.exitedSince == nil
-            && alert.retryAt == nil
+            && alert.retryAt == nil && !alert.repeated
+            && alert.rest == nil && alert.number != slot?.number
     }
 
+    /// A decision that could not go for a minute is made again. One that waits for a disabled control is
+    /// kept: whatever it rests on restarts the alert when it changes.
     private mutating func dropStaleDecisions(now: Instant) {
         for index in entries.indices {
             guard case .ready(_, let at) = entries[index].stage, entries[index].standing == .open,
-                at.duration(to: now) >= Timing.decisionLife
+                entries[index].number != slot?.number,
+                at.duration(to: now) >= Timing.decisionLife, disabledControl(entries[index]) == nil
             else { continue }
             restart(index)
         }
@@ -96,7 +100,7 @@ extension AlertBook {
         if snapshot.endpoint.address == nil, snapshot.endpoint.shown == "unknown" {
             return leave(index, .noEndpoint)
         }
-        guard !policy.fingerprint.isEmpty else { return explain(index, "no policy is loaded") }
+        guard !policy.fingerprint.isEmpty else { return }
         switch alert.stage {
         case .verify:
             guard !isAsked(.verify, alert.number) else { return }
@@ -132,6 +136,7 @@ extension AlertBook {
             judgeCalls.append(JudgeCall(ticket: ticket, queries: queries, waiters: [waiter]))
             effects.append(.judge(ticket, queries))
         }
+        settle(index, .judgeFailed, .press)
         entries[index].stage = .awaitingJudge
         entries[index].judgeWaitSince = nil
     }
@@ -149,7 +154,7 @@ extension AlertBook {
         for index in entries.indices {
             let alert = entries[index]
             guard let snapshot = alert.snapshot, !alert.vanished, alert.standing != .pressed,
-                alert.standing != .left(.unclearTwin), !isAsked(.checkProcess, alert.number)
+                alert.standing != .left(.unclearTwin), !alert.repeated, !isAsked(.checkProcess, alert.number)
             else { continue }
             effects.append(.checkProcess(ask(.checkProcess, index), pid: snapshot.pid))
         }
@@ -161,7 +166,6 @@ extension AlertBook {
             entries[index].exitedSince = nil
         } else if entries[index].exitedSince == nil {
             entries[index].exitedSince = now
-            if entries[index].standing == .open { explain(index, "the program has ended") }
         }
     }
 
@@ -175,10 +179,14 @@ extension AlertBook {
             entries[opened].openedDetails = true
         }
         guard let index else { return }
+        if case .done = result { entries[index].refusals = 0 }
         switch result {
         case .done, .menuStuck: break
-        case .held: wait(index, .zero, "you are using the alert", now: now)
-        case .refused(let why), .changed(let why): retry(index, "details cannot be opened: \(why)", now: now)
+        case .held: wait(index, .zero, .details, "you are using the alert", now: now)
+        case .refused(let why): refused(index, .details, "details cannot be opened: \(why)", now: now)
+        case .changed(let why):
+            entries[index].refusals = 0
+            retry(index, .details, "details cannot be opened: \(why)", now: now)
         }
     }
 
@@ -198,9 +206,10 @@ extension AlertBook {
         case .startedAfterAlert:
             leave(index, .processChanged)
         case .unverified(let why, _):
-            retry(index, "not verified: \(why)", now: now)
+            retry(index, .verify, "not verified: \(why)", now: now)
         case .verified(let program):
             entries[index].program = program
+            settle(index, .verify)
             entries[index].stage = .decide
             remember(index, program, now: now)
         }
@@ -216,6 +225,11 @@ extension AlertBook {
 
     mutating func decided(_ ticket: Ticket, _ answer: DecisionAnswer, now: Instant) {
         guard let index = answered(.decide, ticket) else { return }
+        switch answer {
+        case .needsNames, .needsJudge: settle(index, .decide)
+        case .decided: settle(index, .decide, .judgeDropped, .judgeFailed)
+        case .retry: break
+        }
         switch answer {
         case .needsNames(let query): entries[index].stage = .lookUp(query)
         case .needsJudge(let queries):
@@ -236,7 +250,6 @@ extension AlertBook {
         }
         if switchOn {
             entries[index].stage = .ready(decision, at: now)
-            explain(index, "decided: \(decision.reason)")
         } else {
             record(index, .wouldPress(action), decision: decision)
             entries[index].standing = .left(.switchedOff)
@@ -257,10 +270,10 @@ extension AlertBook {
             let failures = entries[index].judgeFailures
             entries[index].judgeFailures += 1
             wait(
-                index, failures < pauses.count ? pauses[failures] : .seconds(300), "judge failed: \(why)",
-                now: now)
-        case .dropped(let why): retry(index, "judge request dropped: \(why)", now: now)
-        case .unavailable(let why): retry(index, "cannot decide: \(why)", now: now)
+                index, failures < pauses.count ? pauses[failures] : .seconds(300), .judgeFailed,
+                "judge failed: \(why)", now: now)
+        case .dropped(let why): retry(index, .judgeDropped, "judge request dropped: \(why)", now: now)
+        case .unavailable(let why): retry(index, .decide, "cannot decide: \(why)", now: now)
         }
     }
 

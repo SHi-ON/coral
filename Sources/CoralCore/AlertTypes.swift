@@ -10,6 +10,20 @@ public struct WindowToken: Hashable, Sendable {
     }
 }
 
+/// What stays of an alert that was pressed in this run. In its window only another process id or another
+/// LuLu time stamp makes a new alert: where just the shown text changed, it is the pressed one.
+public struct PressedKey: Hashable, Sendable {
+    public var window: WindowToken
+    public var pid: Int32
+    public var timeStamp: String
+
+    public init(_ snapshot: AlertSnapshot) {
+        window = snapshot.id.window
+        pid = snapshot.pid
+        timeStamp = snapshot.timeStamp
+    }
+}
+
 /// One alert. The same window with another fingerprint is another alert.
 public struct AlertID: Hashable, Sendable {
     public var window: WindowToken
@@ -46,6 +60,11 @@ public enum ShownDuration: Hashable, Sendable {
     case expires(hours: Int?, minutes: Int?)
 }
 
+/// A control a press may need.
+public enum AlertControl: Hashable, Sendable {
+    case allow, block, scope, always, once, expires
+}
+
 /// A completely read alert. All texts come from strangers.
 public struct AlertSnapshot: Hashable, Sendable {
     public var id: AlertID
@@ -58,10 +77,12 @@ public struct AlertSnapshot: Hashable, Sendable {
     public var endpoint: Endpoint
     public var scope: RuleScope
     public var duration: ShownDuration
+    /// The controls this reading showed disabled.
+    public var disabled: Set<AlertControl>
 
     public init(
         id: AlertID, pid: Int32, name: String, path: String, args: String, timeStamp: String,
-        endpoint: Endpoint, scope: RuleScope, duration: ShownDuration
+        endpoint: Endpoint, scope: RuleScope, duration: ShownDuration, disabled: Set<AlertControl> = []
     ) {
         self.id = id
         self.pid = pid
@@ -72,6 +93,7 @@ public struct AlertSnapshot: Hashable, Sendable {
         self.endpoint = endpoint
         self.scope = scope
         self.duration = duration
+        self.disabled = disabled
     }
 }
 

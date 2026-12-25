@@ -18,7 +18,11 @@ public protocol WindowDriver {
     func putBack(
         _ original: ShownDuration, ifStill ours: RuleDuration, in window: WindowToken
     ) -> ControlResult
-    func press(_ action: RuleAction, in window: WindowToken) -> PressAttempt
+    /// `refusal` is asked after the driver's last reading, immediately before `AXPress`; a reason
+    /// prevents the press and comes back as `changed`.
+    func press(
+        _ action: RuleAction, in window: WindowToken, unless refusal: () -> String?
+    ) -> PressAttempt
 }
 
 /// Who is asking.
@@ -39,6 +43,8 @@ public protocol RulesSource: Sendable {
 public protocol Judge: Sendable {
     /// One outcome per query, in order. Returns within the gateway's limit.
     func judge(_ queries: [JudgeQuery]) async -> [JudgeOutcome]
+    /// Gets ready for a request that is likely to come. It asks nothing.
+    func prepare() async
 }
 
 /// Forward lookup with the system resolver.
@@ -52,6 +58,8 @@ public protocol LedgerStore {
     /// Missing means off.
     func isOn() throws -> Bool
     func setOn(_ on: Bool) throws
+    /// How often the owner has switched on. It says whether a `listen on` came after something.
+    func timesSwitchedOn() throws -> Int
     /// Finds the entry by `ConnectionKey(rule)` or adds it. An owner decision is never replaced by another.
     func record(_ rule: LuLuRule, _ decision: Decision, at date: Date) throws -> Int64
     func markApplied(_ id: Int64, savedRuleID: String?) throws
@@ -62,6 +70,13 @@ public protocol LedgerStore {
     /// Oldest first.
     func history(_ id: Int64) throws -> [LedgerHistory]
     func ownerChoices() throws -> [OwnerChoice]
+    /// Keeps `ruleID` as Coral's own for good: a rule a press of Coral caused without an owner
+    /// decision. `entry` is the ledger entry of that press, if it has one.
+    func addCoralRule(_ ruleID: String, entry: Int64?, at date: Date) throws
+    /// The ids kept by `addCoralRule`, and the saved rule ids of the entries the owner did not decide
+    /// that were applied at any time, by the entry or its history. A LuLu rule with such an id is
+    /// Coral's own, never an owner decision.
+    func coralRuleIDs() throws -> Set<String>
     func removeOwnerDecision(_ id: Int64) throws
     /// Changes whenever another process has written.
     func revision() throws -> Int64

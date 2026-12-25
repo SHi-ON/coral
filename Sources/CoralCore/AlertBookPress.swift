@@ -7,7 +7,9 @@ extension AlertBook {
             let alert = entries[index]
             guard case .ready(let decision, let at) = alert.stage, alert.standing == .open, !alert.vanished,
                 !alert.absent, !alert.closed, alert.exitedSince == nil, alert.retryAt == nil,
-                alert.id.fingerprint.isEmpty || !pressedIDs.contains(alert.id)
+                disabledControl(alert) == nil,
+                alert.id.fingerprint.isEmpty || !pressedIDs.contains(alert.id), !alert.repeated,
+                alert.rest == nil
             else { continue }
             let older = best.map { at < $0.at || (at == $0.at && alert.number < $0.number) } ?? true
             if older { best = (index, decision, at, alert.number) }
@@ -26,8 +28,9 @@ extension AlertBook {
             else { return false }
             return alert.standing != .pressed && alert.standing != .left(.unclearTwin) && !alert.noClose
                 && !alert.vanished && !alert.absent && !alert.closed && alert.retryAt == nil
+                && disabledControl(alert) == nil
                 && (alert.id.fingerprint.isEmpty || !pressedIDs.contains(alert.id))
-                && !path.isEmpty && !path.contains("…")
+                && !alert.repeated && alert.rest == nil && !path.isEmpty && !path.contains("…")
         }
         if let index { press(index, .closeEnded) }
     }
@@ -38,7 +41,8 @@ extension AlertBook {
             return false
         }
         switch alert.stage {
-        case .awaitingJudge, .ready: return true
+        case .awaitingJudge: return true
+        case .ready: return disabledControl(alert) == nil
         case .verify, .decide, .lookUp, .judge:
             return asked.contains { $0.number == alert.number && $0.work != .checkProcess }
         }
@@ -57,6 +61,13 @@ extension AlertBook {
         guard let held = slot, held.order.ticket == report.ticket else { return }
         slot = nil
         guard let index = index(of: held.number) else { return }
+        if case .notPressed = report.result {
+        } else {
+            entries[index].refusals = 0
+            // A switch, policy or owner change during the press forgot what was pressed on.
+            entries[index].snapshot = held.order.snapshot
+            if case .answer(_, let verified) = held.order.purpose { entries[index].program = verified }
+        }
         let decision: Decision? =
             switch held.order.purpose {
             case .answer(let decision, _): decision
@@ -68,7 +79,7 @@ extension AlertBook {
         case .menuStuck:
             stop("the scope menu could not be closed")
             retire(report)
-            retry(index, "the scope menu could not be closed", now: now)
+            retry(index, .press, "the scope menu could not be closed", now: now)
         case .confirmed(let rule):
             record(
                 index, .pressed(decision?.verdict == .allow ? .allow : .block), decision: decision,
@@ -102,19 +113,33 @@ extension AlertBook {
     private mutating func pressed(_ index: Int, _ reason: String) {
         entries[index].standing = .pressed
         entries[index].generation = next()
-        pressedIDs.insert(entries[index].id)
-        // A second entry for this very window and fingerprint is the same press, never a new one.
         let id = entries[index].id
+        hold(id)
+        guard let snapshot = entries[index].snapshot else { return }
+        let key = PressedKey(snapshot)
+        pressedKeys.insert(key)
+        // A second entry for this very window and fingerprint is the same press, never a new one; so is
+        // one that shows the same process and time stamp with another text, which stays open.
         for other in entries.indices
-        where other != index && entries[other].id == id
-            && !id.fingerprint.isEmpty
-        {
-            entries[other].standing = .pressed
+        where other != index && entries[other].snapshot.map(PressedKey.init) == key {
             entries[other].recorded = true
-            entries[other].generation = next()
-            entries[other].judgeWaitSince = nil
+            if entries[other].id == id {
+                entries[other].standing = .pressed
+                entries[other].generation = next()
+                entries[other].judgeWaitSince = nil
+                explain(other, reason)
+            } else {
+                entries[other].repeated = true
+                restart(other)
+            }
         }
         explain(index, reason)
+    }
+
+    /// Never to be pressed again in this run, and its mark stays while its window is there.
+    mutating func hold(_ id: AlertID) {
+        pressedIDs.insert(id)
+        if !held.contains(id) { held.append(id) }
     }
 
     /// The stop is stored before the record, and both before the intent goes.
@@ -139,10 +164,7 @@ extension AlertBook {
         // A report for a superseded incarnation changes nothing in the new one.
         guard entries[index].generation == order.ticket.generation else {
             if order.purpose == .closeEnded {
-                switch abort {
-                case .ownerRule, .refused: entries[index].noClose = true
-                default: break
-                }
+                if case .ownerRule = abort { entries[index].noClose = true }
             }
             return
         }
@@ -153,19 +175,24 @@ extension AlertBook {
             default: false
             }
         if !keeps { restart(index) }
+        // "In a row": only another passing hindrance leaves the count.
         switch abort {
-        case .held: wait(index, .zero, "you are using the mouse or the alert", now: now)
-        case .busy: wait(index, .zero, "the database is busy", now: now)
-        case .windowGone: retry(index, "the window was not there", now: now)
-        case .changed(let why): retry(index, "changed before the press: \(why)", now: now)
-        case .unavailable(let why): retry(index, "cannot press: \(why)", now: now)
-        case .ownerRule(let rule): refused(index, .ownerRule(rule), order)
-        case .refused(let why): refused(index, .controlRefused(why), order)
+        case .held, .busy, .refused: break
+        default: entries[index].refusals = 0
         }
-    }
-
-    private mutating func refused(_ index: Int, _ reason: LeftReason, _ order: PressOrder) {
-        if order.purpose == .closeEnded { entries[index].noClose = true }
-        if entries[index].standing == .open, !entries[index].vanished { leave(index, reason) }
+        switch abort {
+        case .held: wait(index, .zero, .press, "you are using the mouse or the alert", now: now)
+        case .busy: wait(index, .zero, .press, "the database or another Coral is busy", now: now)
+        case .windowGone: retry(index, .press, "the window was not there", now: now)
+        case .changed(let why): retry(index, .press, "changed before the press: \(why)", now: now)
+        case .unavailable(let why): retry(index, .press, "cannot press: \(why)", now: now)
+        // A failed attempt, not a reason to leave: nothing was pressed.
+        case .refused(let why): refused(index, .press, "a control refused: \(why)", now: now)
+        case .ownerRule(let rule):
+            if order.purpose == .closeEnded { entries[index].noClose = true }
+            if entries[index].standing == .open, !entries[index].vanished {
+                leave(index, .ownerRule(rule))
+            }
+        }
     }
 }

@@ -44,6 +44,8 @@ public enum Event: Hashable, Sendable {
     case journalLoaded(JournalState)
     /// Listener: the journal is damaged. Stopped until the owner has removed the file.
     case journalDamaged(String)
+    /// Listener: the journal was worked off again because a stop was cleared; before that `stopChanged`.
+    case journalRecovered(JournalState)
     /// Listener: a `record`, `stop` or journal effect could not be stored.
     case storageFailed(String)
     /// `WindowDriver.list`, answering `listWindows`.

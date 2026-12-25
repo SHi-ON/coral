@@ -6,7 +6,6 @@ public enum LeftReason: Hashable, Sendable {
     /// The endpoint has neither a name nor an address.
     case noEndpoint
     case ownerRule(String)
-    case controlRefused(String)
     /// Another process than the one first seen. Never reopened.
     case processChanged
     /// After a restart an identical pressed alert cannot be told from this one.
@@ -38,11 +37,14 @@ public struct AlertRecord: Hashable, Sendable {
     public var operation: String?
     public var ledgerID: Int64?
     public var savedRuleID: String?
+    /// The rule to keep as Coral's own for good.
+    public var causedRuleID: String?
 
     public init(
         alert: AlertID, name: String, endpoint: String, outcome: RecordOutcome,
         snapshot: AlertSnapshot? = nil, program: Program? = nil, decision: Decision? = nil,
-        operation: String? = nil, ledgerID: Int64? = nil, savedRuleID: String? = nil
+        operation: String? = nil, ledgerID: Int64? = nil, savedRuleID: String? = nil,
+        causedRuleID: String? = nil
     ) {
         self.alert = alert
         self.name = name
@@ -54,6 +56,7 @@ public struct AlertRecord: Hashable, Sendable {
         self.operation = operation
         self.ledgerID = ledgerID
         self.savedRuleID = savedRuleID
+        self.causedRuleID = causedRuleID
     }
 }
 

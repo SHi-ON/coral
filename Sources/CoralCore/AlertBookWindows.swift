@@ -55,13 +55,22 @@ extension AlertBook {
             }
         }
         for number in gone { finishGone(number) }
+        var new: [WindowToken] = []
         for window in list.windows
         where current(window) == nil
             && !entries.contains(where: { $0.window == window })
-        { add(window, now: now) }
-        round += 1
+        {
+            add(window, now: now)
+            new.append(window)
+        }
         // Absent windows join the rotation, or their invalid reads would starve behind present ones.
         let all = absentWindows + list.windows
+        guard readQueue.isEmpty else {
+            // The reads of the last list are still out: they go on, after the new windows.
+            readQueue = new + readQueue.filter(all.contains)
+            return
+        }
+        round += 1
         let start = all.isEmpty ? 0 : round % all.count
         readQueue = all.isEmpty ? [] : Array(all[start...]) + all[..<start]
     }
@@ -73,6 +82,7 @@ extension AlertBook {
         for mark in oldMarks where mark.lulu != new { effects.append(.forgetPressed(mark)) }
         oldMarks.removeAll { $0.lulu != new }
         pressedIDs = pressedIDs.filter { $0.window.lulu == new }
+        pressedKeys = pressedKeys.filter { $0.window.lulu == new }
     }
 
     /// The alert the window shows now.
@@ -98,8 +108,9 @@ extension AlertBook {
                 finishGone(entries[index].number)
             }
         case .reading(.unreadable(_, let why)):
-            explain(index, "not readable: \(why)")
+            entries[index].trouble = (.read, "not readable: \(why)")
         case .reading(.collapsed(_, let name, let endpoint)):
+            settle(index, .read)
             collapsed(index, name: name, endpoint: endpoint, now: now)
         case .reading(.full(let snapshot)):
             guard snapshot.id.window == window else { return }
@@ -116,7 +127,6 @@ extension AlertBook {
         entries[index].name = name
         entries[index].endpoint = endpoint
         entries[index].closed = true
-        if entries[index].standing == .open { explain(index, "details closed") }
     }
 
     private mutating func full(_ index: Int, _ snapshot: AlertSnapshot, now: Instant) {
@@ -128,6 +138,23 @@ extension AlertBook {
                 && (alert.name != snapshot.name || alert.endpoint != snapshot.endpoint.shown)
             : alert.id != snapshot.id
         if other { index = replace(index, now: now) }
+        let waited = disabledControl(entries[index]) != nil
+        if let rest = entries[index].rest {
+            // Details that were closed before are a change in themselves.
+            if entries[index].closed || (rest.seen != nil && rest.seen != snapshot) {
+                unrest(index)
+            } else {
+                entries[index].rest?.seen = snapshot
+            }
+        }
+        settle(index, .read, .details)
+        // Other controls than at the failed attempt: try again at once.
+        if let old = entries[index].snapshot, old.disabled != snapshot.disabled,
+            entries[index].trouble?.step == .press
+        {
+            entries[index].retryAt = nil
+            entries[index].trouble = nil
+        }
         let first = entries[index].id.fingerprint.isEmpty
         entries[index].id = snapshot.id
         entries[index].snapshot = snapshot
@@ -137,6 +164,12 @@ extension AlertBook {
         // Details that were open once are never opened again: the owner closed them.
         entries[index].openedDetails = true
         if first { firstFullReading(index, snapshot) }
+        // The decision that waited for the control goes now, as one just made.
+        if waited, disabledControl(entries[index]) == nil,
+            case .ready(let decision, _) = entries[index].stage
+        {
+            entries[index].stage = .ready(decision, at: now)
+        }
     }
 
     private mutating func firstFullReading(_ index: Int, _ snapshot: AlertSnapshot) {
@@ -144,16 +177,23 @@ extension AlertBook {
         if pressedIDs.contains(snapshot.id) {
             entries[index].standing = .pressed
             entries[index].recorded = true
+            explain(index, "already pressed")
+        } else if pressedKeys.contains(PressedKey(snapshot)) {
+            entries[index].repeated = true
+            entries[index].recorded = true
         } else if oldMarks.contains(mark) {
             leave(index, .unclearTwin)
         }
     }
 
-    /// The window shows another alert now.
+    /// The window shows another alert now. The new one is added first, so that the old one does
+    /// not count as a window gone.
     private mutating func replace(_ index: Int, now: Instant) -> Int {
         let window = entries[index].window
-        finishGone(entries[index].number)
-        return add(window, now: now)
+        let old = entries[index].number
+        let number = entries[add(window, now: now)].number
+        finishGone(old)
+        return entries.firstIndex { $0.number == number }!
     }
 
     /// The only way an alert leaves the book. While its press is out it stays until the report.
@@ -166,21 +206,31 @@ extension AlertBook {
         }
         if !entries[index].recorded { record(index, .closedBeforeAnswered) }
         let alert = entries.remove(at: index)
+        let shown = entries.contains { $0.window == alert.window }
+        if case .left(.unclearTwin) = alert.standing {
+            if shown {
+                // Maybe pressed: its mark stays with the window.
+                hold(alert.id)
+            } else {
+                forgetUnclear(alert)
+            }
+        }
+        guard !shown else { return }
+        for id in held where id.window == alert.window {
+            effects.append(.forgetPressed(PressedMark(lulu: id.window.lulu, fingerprint: id.fingerprint)))
+        }
+        held.removeAll { $0.window == alert.window }
+    }
+
+    /// A mark stays while as many identical alerts are shown as there are marks.
+    private mutating func forgetUnclear(_ alert: Alert) {
         let mark = PressedMark(lulu: alert.window.lulu, fingerprint: alert.id.fingerprint)
-        switch alert.standing {
-        case .pressed:
+        let twins = entries.count {
+            $0.standing == .left(.unclearTwin) && $0.id.fingerprint == mark.fingerprint
+        }
+        if oldMarks.count(where: { $0 == mark }) > twins, let at = oldMarks.firstIndex(of: mark) {
+            oldMarks.remove(at: at)
             effects.append(.forgetPressed(mark))
-        case .left(.unclearTwin):
-            // A mark stays while as many identical alerts are shown as there are marks.
-            let twins = entries.count {
-                $0.standing == .left(.unclearTwin) && $0.id.fingerprint == mark.fingerprint
-            }
-            if oldMarks.count(where: { $0 == mark }) > twins, let at = oldMarks.firstIndex(of: mark) {
-                oldMarks.remove(at: at)
-                effects.append(.forgetPressed(mark))
-            }
-        case .open, .left:
-            break
         }
     }
 }

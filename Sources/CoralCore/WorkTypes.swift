@@ -204,7 +204,7 @@ public struct PressOrder: Hashable, Sendable {
 /// Why nothing was pressed. The slot is free and no intent is left.
 public enum PressAbort: Hashable, Sendable {
     case held(OwnerActivity)
-    /// The database was locked by another writer.
+    /// The database was locked by another writer, or another press holds the press lock.
     case busy
     case windowGone
     /// The window, program, policy, switch, rules or owner decisions differ from what was decided on.
@@ -239,11 +239,17 @@ public struct PressReport: Hashable, Sendable {
     public var operation: String?
     /// The ledger entry recorded before the press.
     public var ledgerID: Int64?
+    /// The LuLu rule this confirmed press caused without an owner decision.
+    public var causedRuleID: String?
 
-    public init(ticket: Ticket, result: PressResult, operation: String? = nil, ledgerID: Int64? = nil) {
+    public init(
+        ticket: Ticket, result: PressResult, operation: String? = nil, ledgerID: Int64? = nil,
+        causedRuleID: String? = nil
+    ) {
         self.ticket = ticket
         self.result = result
         self.operation = operation
         self.ledgerID = ledgerID
+        self.causedRuleID = causedRuleID
     }
 }
