@@ -255,7 +255,7 @@ A record says "allow" or "block" only for a press Coral made and confirmed.
 
 | Situation | Behaviour |
 |---|---|
-| Screen locked or display asleep | The session dictionary has `CGSSessionScreenIsLocked` only while the screen is locked, so a dictionary on the console, with a main display that is online and awake and without that key, is usable. No dictionary, off the console, a display that is offline or asleep, or an unreadable value mean locked. A real lock (plan item 3.5) and a real sleeping display still have to be observed. While locked: no reads, no presses, "gone" timers reset, the watchdog tolerates it, `status` says since when. After unlocking tick at once; everything open is due |
+| Screen locked or display asleep | The session dictionary has `CGSSessionScreenIsLocked` only while the screen is locked, so a dictionary on the console, with a main display that is online and awake and without that key, is usable. No dictionary, off the console, a display that is offline or asleep, or an unreadable value mean locked. A real lock and a real sleeping display still have to be observed. While locked: no reads, no presses, "gone" timers reset, the watchdog tolerates it, `status` says since when. After unlocking tick at once; everything open is due |
 | Empty or partial window list | Never finishes an alert by itself (§8) |
 | Permission missing | Notify once per loss, keep alerts open, check again at every tick; trust is never remembered |
 | Owner uses the pointer or clicks | Hold and keep the decision. Keep retrying, never give up |
