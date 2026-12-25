@@ -50,6 +50,9 @@ known limits. Claim only what was checked.
 
 The notes are published exactly as written. Nothing in them is run.
 
+A sentence that waits for a result starts with `[DRAFT`. The release checks refuse the notes, and
+the changelog entry of the release, while any line of them holds that marker.
+
 ## Who can release
 
 You need permission to push to `main`, to create `v*` tags and to run workflows in
@@ -109,6 +112,11 @@ git commit -m "release: vX.Y.0"
 
 ### 3. Verify and rehearse
 
+Replace or remove every `[DRAFT` sentence first. The `audit` check reads the notes of a release
+commit too, so CI fails on a marker.
+
+Before the push:
+
 ```sh
 swift format lint --strict -r Sources Tests Tools Package.swift
 swift build -c release --only-use-versions-from-resolved-file
@@ -116,17 +124,19 @@ swift test --no-parallel --only-use-versions-from-resolved-file
 swift Tools/Release.swift audit origin/main HEAD
 swift Tools/Release.swift self-test
 swift Tools/Release.swift preview
-swift Tools/Release.swift rehearse
 ```
 
 `preview` writes `coral-X.Y.0-source.tar.gz` and `checksums.txt` to `.build/dist`, from the
-committed files only. `rehearse` runs the tag checks without a tag.
+committed files only.
 
-Push the commit to `main`, wait for CI, then rehearse the release workflow. A manual run does
-everything except publishing:
+`rehearse` runs the tag checks without a tag, and it needs the commit to be on `main`. So push,
+wait for CI, then rehearse, here or with a manual run of the release workflow, which does
+everything except publishing. Both come before the tag:
 
 ```sh
 git push origin main
+git fetch origin
+swift Tools/Release.swift rehearse
 gh workflow run release.yml -R Aureuma/coral --ref main
 gh run list -R Aureuma/coral -w release.yml -L 1
 gh run watch <run-id> -R Aureuma/coral --exit-status
@@ -135,6 +145,10 @@ gh run watch <run-id> -R Aureuma/coral --exit-status
 Read the `coral-source` and `coral-notes` files of that run. Also check from a fresh clone that
 `.build/release/coral --version` prints `coral X.Y.0`. If another commit lands on `main`, stop and
 start this step again. Never push a trial tag.
+
+A failed rehearsal is repaired by a further commit on `main`, never by a tag. That commit raises
+PATCH, and only the commit that sets `X.Y.0` can be tagged, so the release then needs a new
+release commit for the next minor version, with its own changelog entry and notes.
 
 ### 4. Tag and publish
 
@@ -211,7 +225,8 @@ week. Check `git status`, `git worktree list` and the open pull requests in both
 
 ## When something fails
 
-Before the tag is pushed, fix the problem on `main` and rehearse again.
+Before the tag is pushed, a fault outside the commit is fixed and the rehearsal run again. A fault
+in the commit is repaired as [step 3](#3-verify-and-rehearse) says.
 
 - The release run failed before creating a draft: fix the cause. If the fix needs a new commit,
   it goes into the next minor version, because the pushed tag stays where it is. Otherwise rerun
