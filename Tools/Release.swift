@@ -2,6 +2,8 @@
 //
 //   swift Tools/Release.swift audit BASE HEAD   every new commit raises the version
 //   swift Tools/Release.swift preview           source archive and checksum in .build/dist
+//   swift Tools/Release.swift validate TAG      an annotated release tag and its notes
+//   swift Tools/Release.swift rehearse          the same checks before the tag exists
 //   swift Tools/Release.swift self-test         these checks against made-up repositories
 //
 // Release text is only ever read and written as data.
@@ -169,6 +171,54 @@ func audit(base: String, head: String, in repository: Repository) throws -> Int 
     return commits.count
 }
 
+// MARK: - Release tag
+
+/// Checks `commit` as the release `tag`. `tagged` requires the annotated tag to
+/// exist; a rehearsal runs before it does. `refProtected` is GitHub's answer on
+/// a run: anything but "true" means no ruleset guards the pushed tag.
+func validate(
+    tag: String, commit: String, cliVersion: String, tagged: Bool,
+    refProtected: String? = nil, in repository: Repository
+) throws -> Notes {
+    guard tag.hasPrefix("v"), let wanted = Version(tag.dropFirst()), wanted.patch == 0 else {
+        throw Failure("\(tag) is not a release tag of the form vMAJOR.MINOR.0")
+    }
+    if tagged {
+        let reference = "refs/tags/\(tag)"
+        guard repository.commit(reference) != nil else { throw Failure("there is no tag \(tag)") }
+        let kind = try repository.git(["cat-file", "-t", reference])
+        guard kind == "tag" else { throw Failure("\(tag) is not an annotated tag") }
+        guard repository.commit(reference) == commit else {
+            throw Failure("\(tag) does not point at the checked commit \(commit)")
+        }
+        if let refProtected, refProtected != "true" {
+            throw Failure("\(tag) is not protected: add the tag ruleset for v*, then rerun the run")
+        }
+    }
+    guard (try? repository.git(["merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"])) != nil
+    else { throw Failure("commit \(commit) is not on main") }
+
+    let others = try repository.git(["tag", "--points-at", commit])
+        .split(separator: "\n").map(String.init)
+        .filter { $0 != tag && Version($0.hasPrefix("v") ? $0.dropFirst() : $0[...]) != nil }
+    guard others.isEmpty else {
+        throw Failure("commit \(commit) also has the version tag \(others.joined(separator: ", "))")
+    }
+    let bare = String(tag.dropFirst())
+    guard repository.commit("refs/tags/\(bare)") == nil else {
+        throw Failure("a second tag \(bare) exists for this version")
+    }
+
+    let source = try version(at: commit, in: repository)
+    guard source == wanted else { throw Failure("the source says \(source), not \(bare)") }
+    guard cliVersion == bare else { throw Failure("the built coral says \(cliVersion), not \(bare)") }
+    let parent = try version(at: "\(commit)^", in: repository)
+    guard parent.major == wanted.major, parent.minor + 1 == wanted.minor else {
+        throw Failure("\(tag) is not the next minor version after \(parent)")
+    }
+    return try notes(for: tag, at: commit, in: repository)
+}
+
 // MARK: - Source archive
 
 let requiredFiles = [
@@ -235,6 +285,14 @@ func preview(in repository: Repository) throws {
     print("\(distribution)/\(archive)\n\(checksums)", terminator: "")
 }
 
+/// Leaves the title and the text of the release for the publishing job.
+func write(_ notes: Notes, in repository: Repository) throws {
+    let directory = "\(repository.path)/\(distribution)"
+    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+    try Data((notes.title + "\n").utf8).write(to: URL(fileURLWithPath: "\(directory)/title.txt"))
+    try Data(notes.body.utf8).write(to: URL(fileURLWithPath: "\(directory)/notes.md"))
+}
+
 // MARK: - Self-test
 
 /// A made-up repository built from raw objects, so that no hook runs and no
@@ -265,6 +323,20 @@ struct Scratch {
             input: "tree \(tree)\n\(parentLine)author \(person)\ncommitter \(person)\n\n\(version)\n")
     }
 
+    func annotatedTag(_ name: String, at commit: String) throws {
+        let object = try repository.git(
+            ["hash-object", "-t", "tag", "-w", "--stdin"],
+            input: "object \(commit)\ntype commit\ntag \(name)\ntagger \(person)\n\n\(name)\n")
+        try reference("refs/tags/\(name)", object)
+    }
+
+    func reference(_ name: String, _ object: String) throws {
+        _ = try repository.git(["update-ref", name, object])
+    }
+
+    func delete(_ name: String) throws {
+        _ = try repository.git(["update-ref", "-d", name])
+    }
 }
 
 func expect(_ what: String, fails reason: String, _ body: () throws -> Void) throws {
@@ -289,6 +361,83 @@ func selfTest() throws {
     let text = "# v0.3.0 - Example Name\n\nWhat it does, with $(quotes) and `marks`.\n"
     let files = ["CHANGELOG.md": changelog, "docs/releases/v0.3.0.md": text]
     let parent = try scratch.commit("0.2.7", parent: nil)
+    let good = try scratch.commit("0.3.0", parent: parent, files: files)
+    try scratch.reference("refs/remotes/origin/main", good)
+    try scratch.annotatedTag("v0.3.0", at: good)
+
+    func check(
+        _ commit: String, tag: String = "v0.3.0", cli: String = "0.3.0", tagged: Bool = true
+    ) throws -> Notes {
+        try validate(tag: tag, commit: commit, cliVersion: cli, tagged: tagged, in: repository)
+    }
+
+    let expected = Notes(
+        title: "v0.3.0 - Example Name", body: "What it does, with $(quotes) and `marks`.\n")
+    guard try check(good) == expected else { throw Failure("self-test: title or text differ") }
+    try expect("unprotected tag", fails: "not protected") {
+        _ = try validate(
+            tag: "v0.3.0", commit: good, cliVersion: "0.3.0", tagged: true, refProtected: "false",
+            in: repository)
+    }
+    try expect("wrong commit", fails: "does not point at") { _ = try check(parent) }
+    try expect("mismatched program", fails: "built coral says") { _ = try check(good, cli: "0.2.7") }
+    try expect("patch tag", fails: "not a release tag") { _ = try check(good, tag: "v0.3.1") }
+    try expect("bare name", fails: "not a release tag") { _ = try check(good, tag: "0.3.0") }
+    try expect("leading zero", fails: "not a release tag") { _ = try check(good, tag: "v0.03.0") }
+
+    try scratch.reference("refs/tags/0.3.0", good)
+    try expect("duplicate tag", fails: "also has the version tag") { _ = try check(good) }
+    try scratch.delete("refs/tags/0.3.0")
+
+    try scratch.reference("refs/tags/v0.3.0", good)
+    try expect("lightweight", fails: "not an annotated tag") { _ = try check(good) }
+    try scratch.delete("refs/tags/v0.3.0")
+    try expect("no tag", fails: "there is no tag") { _ = try check(good) }
+    guard try check(good, tagged: false) == expected else { throw Failure("self-test: rehearsal differs") }
+
+    try scratch.reference("refs/remotes/origin/main", parent)
+    try expect("off main", fails: "is not on main") { _ = try check(good, tagged: false) }
+
+    let broken: [(String, String, [String: String])] = [
+        ("missing notes", "is missing", ["CHANGELOG.md": changelog]),
+        (
+            "bad date", "is not a date",
+            files.merging(["CHANGELOG.md": "## [v0.3.0] - 2026-02-30\n"]) { $1 }
+        ),
+        (
+            "duplicate entry", "more than one entry",
+            files.merging(["CHANGELOG.md": changelog + changelog]) { $1 }
+        ),
+        (
+            "older entry on top", "first changelog entry",
+            files.merging(["CHANGELOG.md": "## [v0.2.0] - 2026-01-01\n"]) { $1 }
+        ),
+        (
+            "empty notes", "no text",
+            files.merging(["docs/releases/v0.3.0.md": "# v0.3.0 - Example\n\n"]) { $1 }
+        ),
+        (
+            "unnamed notes", "does not start",
+            files.merging(["docs/releases/v0.3.0.md": "# v0.3.0\n\nText.\n"]) { $1 }
+        ),
+    ]
+    for (what, reason, contents) in broken {
+        let commit = try scratch.commit("0.3.0", parent: parent, files: contents)
+        try scratch.reference("refs/remotes/origin/main", commit)
+        try expect(what, fails: reason) { _ = try check(commit, tagged: false) }
+    }
+    for (what, reason, before) in [
+        ("skipped minor", "next minor", "0.1.4"), ("second release", "next minor", "0.3.0"),
+    ] {
+        let commit = try scratch.commit(
+            "0.3.0", parent: try scratch.commit(before, parent: nil), files: files)
+        try scratch.reference("refs/remotes/origin/main", commit)
+        try expect(what, fails: reason) { _ = try check(commit, tagged: false) }
+    }
+    let stale = try scratch.commit("0.2.9", parent: parent, files: files)
+    try scratch.reference("refs/remotes/origin/main", stale)
+    try expect("mismatched source", fails: "the source says") { _ = try check(stale, tagged: false) }
+
     let next = try scratch.commit("0.2.8", parent: parent)
     let release = try scratch.commit("0.3.0", parent: next, files: files)
     let zero = String(repeating: "0", count: 40)
@@ -337,10 +486,20 @@ do {
         print("audit passed: \(count) commits")
     case ("preview", 1):
         try preview(in: repository)
+    case ("validate", 2), ("rehearse", 1):
+        guard let head = repository.commit("HEAD") else { throw Failure("no commit is checked out") }
+        let tagged = arguments.count == 2
+        let tag = try tagged ? arguments[1] : "v\(version(at: head, in: repository))"
+        let cli = try ProcessInfo.processInfo.environment["CORAL_CLI_VERSION"] ?? builtVersion(in: repository)
+        let found = try validate(
+            tag: tag, commit: head, cliVersion: cli, tagged: tagged,
+            refProtected: ProcessInfo.processInfo.environment["GITHUB_REF_PROTECTED"], in: repository)
+        try write(found, in: repository)
+        print("\(tagged ? "valid" : "rehearsal passed"): \(found.title)")
     case ("self-test", 1):
         try selfTest()
     default:
-        throw Failure("usage: Release.swift audit BASE HEAD | preview | self-test")
+        throw Failure("usage: Release.swift audit BASE HEAD | preview | validate TAG | rehearse | self-test")
     }
 } catch {
     FileHandle.standardError.write(Data("\(error)\n".utf8))
