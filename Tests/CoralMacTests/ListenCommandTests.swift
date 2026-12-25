@@ -339,7 +339,7 @@ private final class StubNotifier: Notifier, @unchecked Sendable {
         let text = output.lines.joined(separator: "\n")
         #expect(text.contains("not running from Coral.app"))
         #expect(text.contains("status file"))
-        #expect(text.contains("Coral.app/Contents/MacOS/coral permission"))
+        #expect(text.contains("open -n ~/Applications/Coral.app --args permission"))
     }
 
     @Test("C14.4: notify status reports the state and never prompts")

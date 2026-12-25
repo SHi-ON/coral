@@ -1,5 +1,4 @@
-// Real registration is not run here and the permission outcome stays unproven until
-// item 0.6 runs this code on a signed installed app. Everything below uses a fake.
+// Real registration is not run here: it needs a signed installed app. Everything below uses a fake.
 import CoralTestSupport
 import Foundation
 import ServiceManagement
@@ -49,6 +48,8 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
 
     func status() -> ListenerServiceStatus { state.value.status }
 
+    func stopJob() throws { log?.update { $0.append("stopJob") } }
+
     func openSystemSettingsLoginItems() {
         log?.update { $0.append("openSettings") }
         state.update { $0.openCalls += 1 }
@@ -65,10 +66,63 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
 
     @Test("Every SMAppService status maps to a service status")
     func statusMapping() {
-        #expect(SystemListenerServiceDriver.map(.notRegistered) == .notRegistered)
-        #expect(SystemListenerServiceDriver.map(.enabled) == .enabled)
-        #expect(SystemListenerServiceDriver.map(.requiresApproval) == .requiresApproval)
-        #expect(SystemListenerServiceDriver.map(.notFound) == .notFound)
+        #expect(ListenerServiceStatus(.notRegistered) == .notRegistered)
+        #expect(ListenerServiceStatus(.enabled) == .enabled)
+        #expect(ListenerServiceStatus(.requiresApproval) == .requiresApproval)
+        #expect(ListenerServiceStatus(.notFound) == .notFound)
+    }
+
+    /// An installed bundle whose program is a stand-in that answers, breaks or hangs.
+    private func installed(_ folder: TemporaryFolder, program: String?) throws -> InstallLayout {
+        let layout = InstallLayout.final(home: folder.url)
+        let macOS = layout.app.appending(path: "Contents/MacOS")
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": CoralBundle.identifier], format: .xml, options: 0
+        ).write(to: layout.app.appending(path: "Contents/Info.plist"))
+        if let program {
+            let binary = macOS.appending(path: "coral")
+            try Data("#!/bin/sh\n\(program)\n".utf8).write(to: binary)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path())
+        }
+        return layout
+    }
+
+    @Test("The job is asked about through the installed program")
+    func installedProgramAnswers() throws {
+        let folder = try TemporaryFolder()
+        let layout = try installed(
+            folder, program: #"[ "$1 $2" = "service status" ] && echo '{"status":"enabled"}'"#)
+
+        #expect(ListenerService(layout: layout).status == .enabled)
+    }
+
+    @Test(
+        "A program that is missing, broken or silent is unusable, not a refusal",
+        arguments: [nil, "exit 3", "echo nonsense", "exec sleep 30"])
+    func unusableProgram(program: String?) throws {
+        let folder = try TemporaryFolder()
+        let driver = BinaryListenerServiceDriver(
+            layout: try installed(folder, program: program), timeout: 2)
+
+        #expect(throws: ServiceBinaryUnusable.self) { try driver.status() }
+    }
+
+    @Test("A program that reports a failure is believed")
+    func programReportsFailure() throws {
+        let folder = try TemporaryFolder()
+        let layout = try installed(folder, program: #"echo '{"error":"no"}'; exit 1"#)
+
+        #expect(throws: ListenerServiceError.self) { try ListenerService(layout: layout).unregister() }
+    }
+
+    @Test("Outside an installed app the hidden command refuses with a readable answer")
+    func commandOutsideBundle() throws {
+        let answer = ServiceCommand.run(.register, app: nil)
+
+        #expect(!answer.succeeded)
+        let parsed = try JSONDecoder().decode(ServiceAnswer.self, from: Data(answer.line.utf8))
+        #expect(parsed.error != nil)
     }
 
     @Test("Registration happens once and reports the approval that is missing")
@@ -129,7 +183,7 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
     @Test("The sealed plist carries exactly the decided keys and no log path")
     func plistContents() throws {
         let home = URL(filePath: "/Users/someone")
-        let final = try plistDictionary(ListenerServicePlist.xmlData(layout: .final(home: home)))
+        let final = ListenerServicePlist.dictionary(layout: .final(home: home))
         #expect(
             Set(final.keys) == [
                 "Label", "BundleProgram", "ProgramArguments", "RunAtLoad", "KeepAlive",
@@ -145,9 +199,9 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
 
         let data = URL(filePath: "/Users/someone/test-data")
         let test = ListenerServicePlist.dictionary(
-            layout: .test(
+            layout: InstallLayout(
                 app: URL(filePath: "/Users/someone/Applications/Coral Next.app"),
-                dataDirectory: data))
+                dataDirectory: data, makeLink: false))
         #expect(test["ProgramArguments"] as? [String] == ["coral", "listen", "--data-dir", data.path()])
         #expect(test["StandardOutPath"] == nil)
         #expect(test["StandardErrorPath"] == nil)
@@ -157,9 +211,9 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
     func twoLayouts() {
         let home = URL(filePath: "/Users/someone")
         let final = InstallLayout.final(home: home)
-        let test = InstallLayout.test(
+        let test = InstallLayout(
             app: home.appending(path: "Applications/Coral Next.app"),
-            dataDirectory: home.appending(path: "test-data"))
+            dataDirectory: home.appending(path: "test-data"), makeLink: false)
 
         #expect(final.app.path() != test.app.path())
         #expect(final.dataDirectory == nil)
@@ -200,9 +254,5 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
                 "stagingReady", "unregister", "oldMovedAside", "newMovedIn", "installedVerified",
                 "register",
             ])
-    }
-
-    private func plistDictionary(_ data: Data) throws -> [String: Any] {
-        try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] ?? [:]
     }
 }
