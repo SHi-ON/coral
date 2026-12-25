@@ -6,8 +6,8 @@ import Testing
 
 @testable import CoralMac
 
-/// Listener-level cases (docs/test-cases-live.md D, plus the stale-result, status and
-/// SIGTERM obligations of 4.2). Real accessibility and presses stay unrun: every driver
+/// Listener-level cases (docs/test-cases-live.md D, plus stale results, status and
+/// SIGTERM). Real accessibility and presses stay unrun: every driver
 /// here is a fake and the clock only moves when the test moves it.
 @Suite(.serialized) struct ListenerTests {
     private static let lulu1 = ProcessIdentity(pid: 501, startSeconds: 10, startMicroseconds: 0)
@@ -27,13 +27,58 @@ import Testing
         let fake: FakeWindowDriver
         var afterPress: ((AlertSnapshot, RuleAction, RuleDuration) -> Void)?
         let durations = Locked<[UInt64: RuleDuration]>([:])
+        /// The dispatch queue of every list, read and press call.
+        let queues = Locked<Set<String>>([])
+        /// Runs before each window read, so a test can change the world between a reading and what follows.
+        var beforeRead: (() -> Void)?
+
+        private func noteQueue() {
+            let label = String(cString: __dispatch_queue_get_label(nil))
+            queues.update { _ = $0.insert(label) }
+        }
 
         init(fake: FakeWindowDriver) { self.fake = fake }
 
+        private struct Performed {
+            var count = 0
+            var waiting: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        }
+        private let performed = Locked(Performed())
+
+        /// Returns once that many presses were performed. Waiting on the presses themselves keeps
+        /// the fake clock still while real work is in progress.
+        func waitForPresses(_ count: Int) async {
+            await withCheckedContinuation { continuation in
+                let ready = performed.update {
+                    if $0.count >= count { return true }
+                    $0.waiting.append((count, continuation))
+                    return false
+                }
+                if ready { continuation.resume() }
+            }
+        }
+
+        private func performedOne() {
+            let ready = performed.update { state in
+                state.count += 1
+                let ready = state.waiting.filter { $0.count <= state.count }
+                state.waiting.removeAll { $0.count <= state.count }
+                return ready.map(\.continuation)
+            }
+            for continuation in ready { continuation.resume() }
+        }
+
         func isPermitted() -> Bool { fake.isPermitted() }
         func requestPermission() { fake.requestPermission() }
-        func list() -> Result<WindowList, WindowsUnavailable> { fake.list() }
-        func read(_ window: WindowToken) -> WindowRead { fake.read(window) }
+        func list() -> Result<WindowList, WindowsUnavailable> {
+            noteQueue()
+            return fake.list()
+        }
+        func read(_ window: WindowToken) -> WindowRead {
+            noteQueue()
+            beforeRead?()
+            return fake.read(window)
+        }
         func isUnchanged(lulu: ProcessIdentity) -> Bool { fake.isUnchanged(lulu: lulu) }
         func ownerActivity(_ window: WindowToken) -> OwnerActivity? { fake.ownerActivity(window) }
         func openDetails(_ window: WindowToken) -> ControlResult { fake.openDetails(window) }
@@ -43,6 +88,8 @@ import Testing
             if result == .done { update(window) { $0.scope = .remoteEndpoint } }
             return result
         }
+
+        var durationWasSet: Bool { !durations.value.isEmpty }
 
         func setDuration(_ duration: RuleDuration, in window: WindowToken) -> ControlResult {
             durations.update { $0[window.number] = duration }
@@ -68,7 +115,10 @@ import Testing
             return result
         }
 
-        func press(_ action: RuleAction, in window: WindowToken) -> PressAttempt {
+        func press(
+            _ action: RuleAction, in window: WindowToken, unless refusal: () -> String?
+        ) -> PressAttempt {
+            noteQueue()
             var snapshot: AlertSnapshot?
             fake.state.update { state in
                 for reading in state.windows {
@@ -77,10 +127,11 @@ import Testing
                     }
                 }
             }
-            let attempt = fake.press(action, in: window)
+            let attempt = fake.press(action, in: window, unless: refusal)
             if let snapshot {
                 afterPress?(snapshot, action, durations.value[snapshot.id.window.number] ?? .always)
             }
+            if case .performed = attempt { performedOne() }
             return attempt
         }
 
@@ -106,178 +157,6 @@ import Testing
         }
     }
 
-    /// A driver that records the largest number of simultaneous entries and can hold a
-    /// press inside the driver until the test lets it through.
-    private final class GateWindows: WindowDriver, @unchecked Sendable {
-        let inner: LiveWindows
-        let inside = Locked(0)
-        let maxInside = Locked(0)
-        let enteredPress = Locked(false)
-        let gate = DispatchSemaphore(value: 0)
-
-        init(inner: LiveWindows) { self.inner = inner }
-
-        private func enter() {
-            let count = inside.update {
-                $0 += 1
-                return $0
-            }
-            maxInside.update { $0 = max($0, count) }
-        }
-
-        private func exit() { inside.update { $0 -= 1 } }
-
-        func isPermitted() -> Bool { inner.isPermitted() }
-        func requestPermission() { inner.requestPermission() }
-
-        func list() -> Result<WindowList, WindowsUnavailable> {
-            enter()
-            defer { exit() }
-            return inner.list()
-        }
-
-        func read(_ window: WindowToken) -> WindowRead {
-            enter()
-            defer { exit() }
-            return inner.read(window)
-        }
-
-        func isUnchanged(lulu: ProcessIdentity) -> Bool { inner.isUnchanged(lulu: lulu) }
-
-        func ownerActivity(_ window: WindowToken) -> OwnerActivity? {
-            enter()
-            defer { exit() }
-            return inner.ownerActivity(window)
-        }
-
-        func openDetails(_ window: WindowToken) -> ControlResult {
-            enter()
-            defer { exit() }
-            return inner.openDetails(window)
-        }
-
-        func selectRemoteEndpoint(_ window: WindowToken) -> ControlResult {
-            enter()
-            defer { exit() }
-            return inner.selectRemoteEndpoint(window)
-        }
-
-        func setDuration(_ duration: RuleDuration, in window: WindowToken) -> ControlResult {
-            enter()
-            defer { exit() }
-            return inner.setDuration(duration, in: window)
-        }
-
-        func putBack(
-            _ original: ShownDuration, ifStill ours: RuleDuration, in window: WindowToken
-        ) -> ControlResult {
-            enter()
-            defer { exit() }
-            return inner.putBack(original, ifStill: ours, in: window)
-        }
-
-        func press(_ action: RuleAction, in window: WindowToken) -> PressAttempt {
-            enter()
-            defer { exit() }
-            enteredPress.update { $0 = true }
-            gate.wait()
-            return inner.press(action, in: window)
-        }
-    }
-
-    /// A ledger that counts every entry, so a test can prove the listener stays out of the
-    /// ledger while a press is in flight.
-    private final class CountingLedger: LedgerStore, @unchecked Sendable {
-        let inner: FakeLedgerStore
-        let calls = Locked<[String: Int]>([:])
-
-        init(inner: FakeLedgerStore) { self.inner = inner }
-
-        private func bump(_ name: String) { calls.update { $0[name, default: 0] += 1 } }
-
-        func isOn() throws -> Bool {
-            bump("isOn")
-            return try inner.isOn()
-        }
-        func setOn(_ on: Bool) throws {
-            bump("setOn")
-            try inner.setOn(on)
-        }
-        func record(_ rule: LuLuRule, _ decision: Decision, at date: Date) throws -> Int64 {
-            bump("record")
-            return try inner.record(rule, decision, at: date)
-        }
-        func markApplied(_ id: Int64, savedRuleID: String?) throws {
-            bump("markApplied")
-            try inner.markApplied(id, savedRuleID: savedRuleID)
-        }
-        func entry(_ id: Int64) throws -> LedgerEntry? {
-            bump("entry")
-            return try inner.entry(id)
-        }
-        func entry(for connection: ConnectionKey) throws -> LedgerEntry? {
-            bump("entryFor")
-            return try inner.entry(for: connection)
-        }
-        func entries(verdict: Verdict?, limit: Int) throws -> [LedgerEntry] {
-            bump("entries")
-            return try inner.entries(verdict: verdict, limit: limit)
-        }
-        func history(_ id: Int64) throws -> [LedgerHistory] {
-            bump("history")
-            return try inner.history(id)
-        }
-        func ownerChoices() throws -> [OwnerChoice] {
-            bump("ownerChoices")
-            return try inner.ownerChoices()
-        }
-        func removeOwnerDecision(_ id: Int64) throws {
-            bump("removeOwnerDecision")
-            try inner.removeOwnerDecision(id)
-        }
-        func revision() throws -> Int64 {
-            bump("revision")
-            return try inner.revision()
-        }
-        func withPressLock<Value>(_ body: (LockedLedger) throws -> Value) throws -> Value? {
-            bump("withPressLock")
-            return try inner.withPressLock(body)
-        }
-    }
-
-    /// A journal that can park a press inside its step-1 load, so a test can look at
-    /// what else touches the journal while that press is in flight. While armed, every
-    /// stop-record read is counted: the test arms it just before the switch flip whose
-    /// delivery spawns the press, so any counted read came from that flip's poll —
-    /// after the delivery, while the press belongs to the journal alone.
-    private final class GatedJournal: Journal, @unchecked Sendable {
-        let fake: FakeJournal
-        let armed = Locked(false)
-        let loadEntered = Locked(false)
-        let releaseGate = DispatchSemaphore(value: 0)
-        let stopCallsWhileArmed = Locked(0)
-
-        init(fake: FakeJournal) { self.fake = fake }
-
-        func load() throws -> JournalState {
-            if armed.value {
-                loadEntered.update { $0 = true }
-                _ = releaseGate.wait(timeout: .now() + 30)
-            }
-            return try fake.load()
-        }
-
-        func save(_ state: JournalState) throws { try fake.save(state) }
-
-        func stopRecord() throws -> StopRecord? {
-            if armed.value { stopCallsWhileArmed.update { $0 += 1 } }
-            return try fake.stopRecord()
-        }
-
-        func saveStop(_ record: StopRecord) throws { try fake.saveStop(record) }
-        func removeStop() throws { try fake.removeStop() }
-    }
-
     /// Test-only: every member is a thread-safe fake or an immutable value.
     private final class Harness: @unchecked Sendable {
         let clock = FakeClock()
@@ -285,9 +164,6 @@ import Testing
         let paths: CoralPaths
         let windowsFake: FakeWindowDriver
         let windows: LiveWindows
-        var windowsOverride: (any WindowDriver)?
-        var ledgerOverride: (any LedgerStore)?
-        var journalOverride: GatedJournal?
         let verifier: FakeProgramVerifier
         let rules: FakeRulesSource
         let judge: FakeJudge
@@ -301,9 +177,18 @@ import Testing
         let savedCounter = Locked(0)
         let programsByPID = Locked<[Int32: Program]>([:])
         let addRuleOnPress = Locked(true)
+        /// Two harnesses that share it stand for two installations of one user.
+        var pressLock: URL
+        private let listener = Locked<Listener?>(nil)
+
+        /// Waits until the listener has made every window read it asked for.
+        func settle() async {
+            while let listener = listener.value, await listener.readsOut > 0 {}
+        }
 
         init(switchOn: Bool = true) {
             paths = CoralPaths(home: folder.url)
+            pressLock = folder.url.appending(path: "press.lock")
             let clock = self.clock
             windowsFake = FakeWindowDriver(clock: clock)
             windowsFake.state.update { $0.lulu = ListenerTests.lulu1 }
@@ -366,21 +251,22 @@ import Testing
             let judge = self.judge
             let shutdowns = self.shutdowns
             let policyBox = self.policyBox
-            return Listener(
-                home: "/Users/ada", statusURL: paths.status, windows: windowsOverride ?? windows,
+            let made = Listener(
+                home: "/Users/ada", statusURL: paths.status, windows: windows,
                 verifier: verifier, rules: rules, judge: judge,
                 judgeShutdown: { shutdowns.update { $0 += 1 } },
                 judgeSettingsKey: ("/opt/tools/bin/omp", "@judge", 20),
                 makeJudge: { _ in (judge, { shutdowns.update { $0 += 1 } }) },
-                resolver: resolver, ledger: ledgerOverride ?? ledger,
-                journal: journalOverride ?? journal,
+                resolver: resolver, ledger: ledger, journal: journal,
                 notifier: notifier,
                 session: session, clock: clock, wall: clock.wall,
                 decisionLog: DecisionLog(url: paths.decisionLog),
                 diagnostics: RotatingFile(url: paths.log),
                 policyData: { policyBox.value },
                 policyStore: PolicyStore(home: "/Users/ada"),
-                actingAllowed: actingAllowed)
+                actingAllowed: actingAllowed, pressLock: pressLock)
+            listener.update { $0 = made }
+            return made
         }
 
         func snapshot(
@@ -465,6 +351,7 @@ import Testing
             for _ in 0..<(seconds * 2) {
                 clock.advance(by: .milliseconds(500))
                 await clock.waitForSleepers(1)
+                await settle()
             }
         }
 
@@ -485,6 +372,7 @@ import Testing
                 if condition() { return }
                 clock.advance(by: .milliseconds(500))
                 await clock.waitForSleepers(1)
+                await settle()
                 await spin(until: condition, budget: 1_000)
             }
         }
@@ -493,6 +381,21 @@ import Testing
             await listener.terminate()
             await runTask.value
         }
+    }
+
+    // MARK: - Executor
+
+    @Test("blocking window calls run on the listener's own queue, not on Swift's shared threads")
+    func driverCallsRunOnTheListenersQueue() async {
+        let h = Harness()
+        h.addWindow(h.snapshot(number: 1, pid: 1001))
+        h.verifyOK(pid: 1001)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
+        #expect(h.windows.queues.value == ["com.shi-on.coral.listener"])
+        await h.stop(listener, run)
     }
 
     // MARK: - L01: unlock burst
@@ -515,8 +418,8 @@ import Testing
             let pid = Int32(2000 + number)
             let snap = h.snapshot(number: UInt64(number), pid: pid)
             h.addWindow(snap)
-            h.verifyOK(pid: pid)
-            h.verifier.state.update { $0.exited.insert(pid) }
+            // No verification outcome: a dead program cannot be verified.
+            h.verifier.state.update { _ = $0.exited.insert(pid) }
             ended.append(snap)
         }
         let listener = h.makeListener()
@@ -551,7 +454,9 @@ import Testing
 
     // MARK: - L02/L03: judge scheduling does not block policy alerts
 
-    @Test("L02 20 hanging judge calls do not delay a policy alert, and every call gets its turn")
+    @Test(
+        "L02 20 hanging judge calls do not delay a policy alert, and every call gets its turn",
+        .timeLimit(.minutes(1)))
     func hangingJudgeDoesNotBlockPolicy() async {
         let h = Harness()
         let fixed = h.snapshot(number: 1, pid: 1101)
@@ -571,13 +476,13 @@ import Testing
         let run = h.start(listener)
         await h.park()
         await h.judge.faults.waitUntilHung(.judge, count: 20)
-        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
+        await h.windows.waitForPresses(1)
         #expect(
             h.presses == [.press(.allow, fixed.id.window)],
             "the policy alert presses while the judge hangs")
         #expect(h.judge.faults.count(of: .judge) == 20, "all 20 judge calls are hanging")
         h.judge.faults.release(.judge)
-        await h.stepUntil({ h.presses.count == 21 }, seconds: 300)
+        await h.windows.waitForPresses(21)
         #expect(h.presses.count == 21, "every hanging call answered and pressed afterwards")
         let tokens = Set(
             h.presses.compactMap { change -> WindowToken? in
@@ -643,6 +548,35 @@ import Testing
             h.verifier.faults.count(of: .verify) <= 35 * 30,
             "checks per alert stay on the book's pace")
         await h.stop(listener, run)
+    }
+
+    @Test("two installations that are both on never press at the same time")
+    func oneUserPressesOneAtATime() async {
+        let a = Harness()
+        let b = Harness()
+        b.pressLock = a.pressLock
+        a.addRuleOnPress.update { $0 = false }
+        let first = a.snapshot(number: 1, pid: 1301)
+        a.addWindow(first)
+        a.verifyOK(pid: 1301)
+        let other = b.snapshot(number: 1, pid: 1302)
+        b.addWindow(other)
+        b.verifyOK(pid: 1302)
+        let listenerA = a.makeListener()
+        let runA = a.start(listenerA)
+        await a.park()
+        await a.stepUntil({ a.presses.count == 1 }, seconds: 30)
+        let listenerB = b.makeListener()
+        let runB = b.start(listenerB)
+        await b.park()
+        await b.step(seconds: 3)
+        #expect(b.windowsFake.state.value.changes.isEmpty, "nothing is changed while A's press is out")
+        a.rules.state.update { $0.append(a.savedRule(for: first, action: .allow)) }
+        await a.step(seconds: 2)
+        await b.stepUntil({ b.presses.count == 1 }, seconds: 30)
+        #expect(b.presses.count == 1)
+        await a.stop(listenerA, runA)
+        await b.stop(listenerB, runB)
     }
 
     // MARK: - L07/L11: one listener through the flock
@@ -711,6 +645,92 @@ import Testing
         #expect(h.presses == [.press(.allow, snap.id.window)])
         #expect(h.status()?.permission == .granted)
         #expect(h.notifier.state.value.posted.filter { $0 == .permissionLost }.count == 1)
+        await h.stop(listener, run)
+    }
+
+    // MARK: - A failed write must not outlive the stop it caused
+
+    /// The first press is confirmed and its record cannot be stored; returns once Coral is stopped.
+    private static func failedRecord(_ h: Harness, stopWriteFails: Bool) async {
+        let afterPress = h.windows.afterPress
+        h.windows.afterPress = { snapshot, action, duration in
+            afterPress?(snapshot, action, duration)
+            guard h.presses.count == 1 else { return }
+            h.ledger.faults.set(.fail("disk full"), on: .write, times: 1)
+            if stopWriteFails { h.journal.faults.set(.fail("disk full"), on: .writeStop, times: 1) }
+        }
+        let first = h.snapshot(number: 1, pid: 1501)
+        h.addWindow(first)
+        h.verifyOK(pid: 1501)
+    }
+
+    @Test(
+        "after listen on, a press whose record or stop write failed no longer blocks the next one",
+        arguments: [false, true])
+    func stopClearedAfterFailedWrite(stopWriteFails: Bool) async {
+        let h = Harness()
+        await Self.failedRecord(h, stopWriteFails: stopWriteFails)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.stepUntil({ h.journal.state.value.stop != nil }, seconds: 60)
+        #expect(h.journal.state.value.stop != nil)
+        h.journal.state.update { $0.stop = nil }
+        let second = h.snapshot(number: 2, pid: 1502)
+        h.addWindow(second)
+        h.verifyOK(pid: 1502)
+        await h.stepUntil({ h.presses.count == 2 }, seconds: 60)
+        #expect(h.presses.count == 2)
+        #expect(h.journal.state.value.stop == nil)
+        await h.stop(listener, run)
+    }
+
+    @Test(
+        "one listen on clears a stop that could not be stored; without one it is stored when it can be",
+        arguments: [true, false])
+    func unstoredStopAndListenOn(listenOn: Bool) async throws {
+        let h = Harness()
+        // A listen on from before the stop does not clear it.
+        try h.ledger.setOn(true)
+        await Self.failedRecord(h, stopWriteFails: false)
+        h.journal.faults.set(.fail("disk full"), on: .writeStop)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.stepUntil({ h.journal.faults.count(of: .writeStop) > 0 }, seconds: 60)
+        await h.step(seconds: 2)
+        // The disk has room again, and in one case the owner says listen on before the next poll.
+        h.journal.faults.set(nil, on: .writeStop)
+        if listenOn { try h.ledger.setOn(true) }
+        let second = h.snapshot(number: 2, pid: 1502)
+        h.addWindow(second)
+        h.verifyOK(pid: 1502)
+        await h.stepUntil({ h.presses.count == 2 }, seconds: 30)
+        #expect(h.presses.count == (listenOn ? 2 : 1))
+        #expect((h.journal.state.value.stop == nil) == listenOn)
+        await h.stop(listener, run)
+    }
+
+    @Test("a stop that clears over a press that cannot be proven stops Coral again")
+    func stopClearedOverUnprovenPress() async {
+        let h = Harness()
+        await Self.failedRecord(h, stopWriteFails: false)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.stepUntil({ h.journal.state.value.stop != nil }, seconds: 60)
+        h.rules.state.update { $0 = [] }
+        h.journal.state.update { $0.stop = nil }
+        let second = h.snapshot(number: 2, pid: 1502)
+        h.addWindow(second)
+        h.verifyOK(pid: 1502)
+        await h.stepUntil({ h.journal.state.value.stop != nil }, seconds: 60)
+        #expect(h.journal.state.value.stop?.reason.contains("not confirmed after a restart") == true)
+        await h.step(seconds: 5)
+        #expect(h.presses.count == 1)
+        h.journal.state.update { $0.stop = nil }
+        await h.stepUntil({ h.presses.count == 2 }, seconds: 60)
+        #expect(h.presses.count == 2)
         await h.stop(listener, run)
     }
 
@@ -858,40 +878,41 @@ import Testing
         #expect(h.presses.count == 1)
     }
 
-    @Test("S7: a press spawned by the switch delivery owns the journal until it finishes")
-    func switchDeliveryPressOwnsJournal() async {
-        let h = Harness(switchOn: false)
-        let gated = GatedJournal(fake: h.journal)
-        h.journalOverride = gated
-        let snap = h.snapshot(number: 1, pid: 2001)
-        h.addWindow(snap)
-        h.verifyOK(pid: 2001)
-        h.verifier.state.update { $0.exited.insert(2001) }
+    // MARK: - Opening details
+
+    @Test(
+        "closed details stay closed if the switch, stop, journal or session changed since the last tick",
+        arguments: ["none", "switch", "stop", "journal", "session"])
+    func detailsNeedAFreshCheck(change: String) async {
+        let h = Harness()
+        let token = WindowToken(lulu: ListenerTests.lulu1, number: 1)
+        h.windowsFake.state.update {
+            $0.windows = [.collapsed(token, name: "tool", endpoint: "example.com")]
+        }
+        h.windows.beforeRead = { [weak h] in
+            guard let h else { return }
+            switch change {
+            case "switch": h.ledger.state.update { $0.on = false }
+            case "stop":
+                h.journal.state.update { $0.stop = StopRecord(reason: "invented", at: h.clock.date, pid: 1) }
+            case "journal": h.journal.faults.set(.fail("damaged"), on: .load)
+            case "session": h.session.state.update { $0 = .locked }
+            default: break
+            }
+        }
         let listener = h.makeListener()
         let run = h.start(listener)
         await h.park()
-        // Let the ended proof accumulate while switched off; the close waits for the switch.
-        await h.step(seconds: 76)
-        gated.armed.update { $0 = true }
-        h.ledger.state.update { $0.on = true }
-        // The switch delivery spawns the ended close inside its own drain; the press
-        // parks at its step-1 journal load, in flight.
-        await h.stepUntil({ gated.loadEntered.value }, seconds: 30)
         await h.step(seconds: 2)
-        #expect(
-            gated.stopCallsWhileArmed.value == 0,
-            "pollExternal must not touch the journal after a delivery that spawned a press")
-        gated.armed.update { $0 = false }
-        gated.releaseGate.signal()
-        await h.stepUntil({ h.presses.count == 1 }, seconds: 300)
-        #expect(h.presses == [.press(.block, snap.id.window)])
+        let opened = h.windowsFake.state.value.changes.contains(.openDetails(token))
+        #expect(opened == (change == "none"))
         await h.stop(listener, run)
     }
 
     // MARK: - Watchdog progress (S5)
 
-    @Test("S5: listener progress does not advance while a press is in flight")
-    func progressFrozenDuringPress() async {
+    @Test("S5: ticks and progress go on while a press waits for its confirmation")
+    func progressGoesOnWhileAPressWaits() async {
         let h = Harness()
         h.addRuleOnPress.update { $0 = false }
         let snap = h.snapshot(number: 1, pid: 1702)
@@ -901,17 +922,122 @@ import Testing
         let run = h.start(listener)
         await h.park()
         await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
-        // The press is in flight confirming: both the loop and the confirmation are parked.
+        // Both the loop and the confirmation are parked.
         await h.clock.waitForSleepers(2)
-        let frozen = listener.progress
+        let before = listener.progress
         await h.step(seconds: 3)
-        #expect(
-            listener.progress == frozen,
-            "a press stuck in flight must starve progress so the watchdog can fire")
-        // Once the press finishes, ticks (and progress) resume.
+        #expect(listener.progress > before)
         h.rules.state.update { $0.append(h.savedRule(for: snap, action: .allow)) }
-        await h.stepUntil({ listener.progress > frozen }, seconds: 30)
-        #expect(listener.progress > frozen)
+        await h.step(seconds: 1)
+        await h.stop(listener, run)
+    }
+
+    @Test("a press that never ends stops the progress count, although ticks go on", .timeLimit(.minutes(1)))
+    func hungPressStarvesProgress() async {
+        let h = Harness()
+        let snap = h.snapshot(number: 1, pid: 1703)
+        h.addWindow(snap)
+        h.verifyOK(pid: 1703)
+        // The second program check, the one inside the press, never answers.
+        h.windows.beforeRead = { [weak h] in
+            guard let h, h.windows.durationWasSet else { return }
+            h.verifier.faults.set(.hang, on: .verify, times: 1)
+        }
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.stepUntil({ h.verifier.faults.count(of: .verify) == 2 }, seconds: 30)
+        let started = listener.progress
+        await h.step(seconds: 30)
+        #expect(listener.progress > started, "a press that may still end")
+        await h.step(seconds: 40)
+        let stalled = listener.progress
+        await h.step(seconds: 90)
+        #expect(listener.progress == stalled)
+        h.windows.beforeRead = nil
+        h.verifier.faults.release(.verify)
+        await h.windows.waitForPresses(1)
+        await h.stop(listener, run)
+    }
+
+    @Test("a call that blocks the listener stops the progress count", .timeLimit(.minutes(1)))
+    func blockedListenerStarvesProgress() async {
+        let h = Harness()
+        h.windowsFake.faults.set(.hang, on: .list)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        // The first tick comes at once and lists the windows.
+        await h.windowsFake.faults.waitUntilHung(.list)
+        let blocked = listener.progress
+        for _ in 0..<20 { h.clock.advance(by: .seconds(5)) }
+        #expect(listener.progress == blocked)
+        h.windowsFake.faults.release(.list)
+        await h.clock.waitForSleepers(1)
+        await h.stop(listener, run)
+    }
+
+    // MARK: - The listener goes on during a press
+
+    @Test(
+        "alerts that arrive during an unconfirmed press are found, judged and watched at once",
+        .timeLimit(.minutes(1)))
+    func listenerGoesOnDuringAPress() async {
+        let h = Harness()
+        h.addRuleOnPress.update { $0 = false }
+        let first = h.snapshot(number: 1, pid: 1801)
+        h.addWindow(first)
+        h.verifyOK(pid: 1801)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
+        var others: [AlertSnapshot] = []
+        for number in 2...20 {
+            let pid = Int32(1800 + number)
+            let other = h.snapshot(number: UInt64(number), pid: pid, host: "www\(number).site.example")
+            h.addWindow(other)
+            h.verifyOK(pid: pid, program: ListenerTests.developerProgram)
+            others.append(other)
+        }
+        h.addRuleOnPress.update { $0 = true }
+        await h.step(seconds: 1)
+        await h.settle()
+        await h.spin { h.judge.faults.count(of: .judge) == 19 }
+        #expect(h.judge.faults.count(of: .judge) == 19, "found, verified and judged during the press")
+        // A window that goes meanwhile is proven gone while the first press still waits.
+        h.windowsFake.state.update { $0.windows.removeAll { $0.window == others[18].id.window } }
+        await h.step(seconds: 6)
+        #expect(h.logLines().contains { $0.host == "www20.site.example" })
+        #expect(h.presses.count == 1, "one press at a time")
+        h.rules.state.update { $0.append(h.savedRule(for: first, action: .allow)) }
+        await h.clock.waitForSleepers(2)
+        h.clock.advance(by: .milliseconds(250))
+        // No further tick is needed for the decided ones.
+        await h.windows.waitForPresses(19)
+        #expect(h.presses.count == 19)
+        await h.stop(listener, run)
+    }
+
+    @Test("a policy change during a press asks nothing about that alert again and records it once")
+    func changeDuringAPressRecordsOnce() async {
+        let h = Harness()
+        h.addRuleOnPress.update { $0 = false }
+        let snap = h.snapshot(number: 1, pid: 1901)
+        h.addWindow(snap)
+        h.verifyOK(pid: 1901)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
+        let checks = h.verifier.faults.count(of: .verify)
+        h.policyBox.update { $0 = Data(Harness.policyText(blockSite: true).utf8) }
+        await h.step(seconds: 2)
+        #expect(h.verifier.faults.count(of: .verify) == checks)
+        h.rules.state.update { $0.append(h.savedRule(for: snap, action: .allow)) }
+        await h.step(seconds: 2)
+        let lines = h.logLines().filter { $0.host == "example.com" }
+        #expect(lines.count == 1)
+        #expect(lines.first?.program == ListenerTests.toolPath)
         await h.stop(listener, run)
     }
 
@@ -988,6 +1114,54 @@ import Testing
         await h.stop(listener, run)
     }
 
+    @Test("a damaged journal the owner removed is noticed, and acting resumes without a restart")
+    func removedDamagedJournalResumes() async {
+        let h = Harness()
+        h.addWindow(h.snapshot(number: 1, pid: 2001))
+        h.verifyOK(pid: 2001)
+        h.journal.faults.set(.fail("damaged"), on: .load)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.step(seconds: 2)
+        #expect(h.presses.isEmpty)
+        // The owner removed the file: it loads as an empty journal.
+        h.journal.faults.set(nil, on: .load)
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
+        #expect(h.presses.count == 1)
+        await h.stop(listener, run)
+    }
+
+    @Test("damage during a run stops pressing with a reason, and nothing held in memory is lost")
+    func damageDuringARun() async {
+        let h = Harness()
+        let watch = Watch(
+            operation: "op-watch", path: "/opt/invented/closed", ruleIDsBefore: [],
+            until: h.clock.date.addingTimeInterval(3600))
+        let mark = PressedMark(lulu: ListenerTests.lulu1, fingerprint: "invented")
+        h.journal.state.update { $0.journal = JournalState(watches: [watch], pressed: [mark]) }
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.step(seconds: 2)
+        h.journal.faults.set(.fail("damaged"), on: .load)
+        await h.step(seconds: 2)
+        h.addWindow(h.snapshot(number: 1, pid: 2001))
+        h.verifyOK(pid: 2001)
+        await h.step(seconds: 5)
+        #expect(h.presses.isEmpty)
+        #expect(h.status()?.openAlerts.first?.reason == "the press journal is damaged")
+        // The owner removed the file.
+        h.journal.state.update { $0.journal = JournalState() }
+        h.journal.faults.set(nil, on: .load)
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
+        await h.step(seconds: 2)
+        #expect(h.presses.count == 1)
+        #expect(h.journal.state.value.journal.watches == [watch])
+        #expect(h.journal.state.value.journal.pressed.contains(mark))
+        await h.stop(listener, run)
+    }
+
     @Test("a press proven at restart recovery is applied once in the ledger and logged once")
     func recoveredPressCompleted() async throws {
         let h = Harness()
@@ -1021,60 +1195,123 @@ import Testing
 
     // MARK: - One press at a time against the shared driver and ledger
 
-    @Test("while a press is in flight the listener does not enter the driver or the ledger")
-    func pressInFlightExcludesConcurrentAccess() async {
-        let h = Harness()
-        let gate = GateWindows(inner: h.windows)
-        h.windowsOverride = gate
-        let counting = CountingLedger(inner: h.ledger)
-        h.ledgerOverride = counting
-        let snap = h.snapshot(number: 1, pid: 2201)
+    /// One Block press for the invented site, by the policy or by the owner's own decision.
+    private func pressBlock(_ h: Harness, owner: Bool) async throws {
+        let snap = h.snapshot(number: 1, pid: 2401, host: "www.site.example")
         h.addWindow(snap)
-        h.verifyOK(pid: 2201)
+        h.verifyOK(pid: 2401)
+        if owner {
+            _ = try h.ledger.record(
+                h.savedRule("typed", for: snap, action: .block),
+                Decision(verdict: .block, source: .owner, reason: "coral block"), at: h.clock.date)
+        } else {
+            h.policyBox.update { $0 = Data(Harness.policyText(blockSite: true).utf8) }
+        }
         let listener = h.makeListener()
         let run = h.start(listener)
         await h.park()
-        await h.stepUntil({ gate.enteredPress.value }, seconds: 30)
-        let listsAtGate = h.windowsFake.faults.count(of: .list)
-        let readsAtGate = h.windowsFake.faults.count(of: .read)
-        let ledgerAtGate = counting.calls.value
-        await h.step(seconds: 3)
-        for _ in 0..<1000 { await Task.yield() }
-        #expect(
-            h.windowsFake.faults.count(of: .list) == listsAtGate,
-            "no window list while the press holds the driver")
-        #expect(h.windowsFake.faults.count(of: .read) == readsAtGate)
-        #expect(counting.calls.value == ledgerAtGate, "no ledger entry while the press is in flight")
-        #expect(gate.maxInside.value == 1, "driver entries never overlap")
-        gate.gate.signal()
-        await h.stepUntil({ h.presses.count == 1 }, seconds: 300)
-        await h.stepUntil({ h.logLines().contains { $0.verdict == .allow } }, seconds: 300)
-        #expect(gate.maxInside.value == 1)
+        // The record is written once the press is confirmed, after what the press leaves in the ledger.
+        await h.stepUntil({ h.logLines().contains { $0.verdict == .block } }, seconds: 30)
+        #expect(h.presses.count == 1)
+        await h.stop(listener, run)
+    }
+
+    @Test("a confirmed Block press leaves a rule known as Coral's own")
+    func blockRuleIsCoralsOwn() async throws {
+        let h = Harness()
+        try await pressBlock(h, owner: false)
+        let saved = try #require(h.rules.state.value.first)
+        #expect(try h.ledger.coralRuleIDs() == [saved.uuid])
+    }
+
+    @Test("the rule of an owner decision stays the owner's although Coral pressed it")
+    func ownerPressedRuleStaysTheOwners() async throws {
+        let h = Harness()
+        try await pressBlock(h, owner: true)
+        #expect(!h.rules.state.value.isEmpty)
+        #expect(try h.ledger.coralRuleIDs().isEmpty)
+    }
+
+    @Test(
+        "recovery keeps a Block press's rule as Coral's own only if the intent says no owner decided it",
+        arguments: [(false, Set(["recovered"])), (true, []), (nil, [])] as [(Bool?, Set<String>)])
+    func recoveredBlockRuleIsCoralsOwn(byOwner: Bool?, claimed: Set<String>) async throws {
+        let h = Harness()
+        let snap = h.snapshot(number: 1, pid: 2501)
+        h.verifyOK(pid: 2501)
+        h.rules.state.update { $0 = [h.savedRule("recovered", for: snap, action: .block)] }
+        h.journal.state.update {
+            $0.journal = JournalState(
+                intent: PressIntent(
+                    operation: "op-old", lulu: ListenerTests.lulu1,
+                    fingerprint: snap.id.fingerprint, program: ListenerTests.program,
+                    path: ListenerTests.toolPath, endpoint: snap.endpoint, action: .block,
+                    duration: .always, time: h.clock.date, ruleIDsBefore: [], byOwner: byOwner))
+        }
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.step(seconds: 2)
+        #expect(try h.ledger.coralRuleIDs() == claimed)
+        #expect(Set(h.logLines().compactMap(\.ruleUUID)) == claimed)
+        await h.stop(listener, run)
+    }
+
+    @Test(
+        "the judge is started ahead for an alert the policy does not decide, and only for such a one",
+        arguments: [("example.com", 0), ("192.0.2.10", 1)])
+    func gatewayStartedAhead(host: String, prepared: Int) async {
+        let h = Harness()
+        h.addWindow(h.snapshot(number: 1, pid: 2601, host: host))
+        h.verifyOK(pid: 2601)
+        // The lookup of the bare address never answers, so nothing is asked of the judge.
+        h.resolver.faults.set(.hang, on: .lookUp)
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.stepUntil(
+            { h.resolver.faults.count(of: .lookUp) > 0 || h.presses.count == 1 }, seconds: 30)
+        await h.spin(until: { h.judge.state.value.prepared == 1 }, budget: 1_000)
+        #expect(h.judge.state.value.prepared == prepared)
+        #expect(h.judge.state.value.asked.isEmpty)
         await h.stop(listener, run)
     }
 
     // MARK: - L01/L02 at the sizes of docs/test-cases-live.md D
 
-    @Test("L01 with 35 alerts: 10 live pressed first after unlock, 25 ended closed after the proof")
+    @Test(
+        "L01 with 35 alerts, 8 on screen: 10 live pressed first after unlock, 25 ended closed after the proof"
+    )
     func unlockBurst35() async {
         let h = Harness()
         h.session.state.update { $0 = .locked }
         var live: [AlertSnapshot] = []
         var ended: [AlertSnapshot] = []
-        for number in 1...10 {
+        for number in 1...35 {
             let pid = Int32(4000 + number)
             let snap = h.snapshot(number: UInt64(number), pid: pid)
-            h.addWindow(snap)
-            h.verifyOK(pid: pid)
-            live.append(snap)
+            // Ended programs take five of the first eight places.
+            if number <= 5 || number > 15 {
+                // No verification outcome: a dead program cannot be verified.
+                h.verifier.state.update { _ = $0.exited.insert(pid) }
+                ended.append(snap)
+            } else {
+                h.verifyOK(pid: pid)
+                live.append(snap)
+            }
         }
-        for number in 11...35 {
-            let pid = Int32(4000 + number)
-            let snap = h.snapshot(number: UInt64(number), pid: pid)
-            h.addWindow(snap)
-            // No verification outcome: a dead program cannot be verified.
-            h.verifier.state.update { $0.exited.insert(pid) }
-            ended.append(snap)
+        let all = (live + ended).sorted { $0.id.window.number < $1.id.window.number }
+        for snap in all.prefix(8) { h.addWindow(snap) }
+        let waiting = Locked(Array(all.dropFirst(8)))
+        let listed = Locked(0)
+        let answer = h.windows.afterPress
+        h.windows.afterPress = { [weak h] snapshot, action, duration in
+            answer?(snapshot, action, duration)
+            guard let h else { return }
+            // The pressed window has closed; LuLu shows the next one.
+            if let next = waiting.update({ $0.isEmpty ? nil : $0.removeFirst() }) { h.addWindow(next) }
+            let count = h.status()?.openAlerts.count ?? 0
+            listed.update { $0 = max($0, count) }
         }
         let listener = h.makeListener()
         let run = h.start(listener)
@@ -1082,65 +1319,116 @@ import Testing
         await h.step(seconds: 2)
         #expect(h.windowsFake.faults.count(of: .list) == 0, "locked: nothing is read")
         h.session.state.update { $0 = .usable }
-        for _ in 0..<60 where h.presses.count < 10 {
-            let before = h.presses.count
-            await h.step(seconds: 1)
-            await h.spin { h.presses.count > before }
-        }
-        await h.spin { h.presses.count == 10 }
-        let allowNumbers = h.presses.compactMap { change -> UInt64? in
-            if case .press(.allow, let token) = change { return token.number }
+        await h.stepUntil({ h.presses.count == 35 }, seconds: 900)
+        let actions = h.presses.compactMap { change -> (RuleAction, WindowToken)? in
+            if case .press(let action, let token) = change { return (action, token) }
             return nil
         }
         #expect(
-            Set(allowNumbers) == Set(1...10) && allowNumbers.count == 10,
-            "the 10 live alerts are pressed first, got \(allowNumbers) of \(h.presses.count) presses")
-        await h.step(seconds: 76)
-        for _ in 0..<40 where h.presses.count < 35 {
-            let before = h.presses.count
-            await h.step(seconds: 2)
-            await h.spin { h.presses.count > before }
-        }
-        await h.spin { h.presses.count == 35 }
+            actions.prefix(10).map(\.0) == Array(repeating: .allow, count: 10)
+                && Set(actions.prefix(10).map(\.1)) == Set(live.map(\.id.window)),
+            "the 10 live alerts are pressed first, got \(actions.map(\.1.number))")
         #expect(
-            Set(
-                h.presses.suffix(25).compactMap { change -> WindowToken? in
-                    if case .press(.block, let token) = change { return token }
-                    return nil
-                }) == Set(ended.map(\.id.window)),
+            actions.dropFirst(10).allSatisfy { $0.0 == .block }
+                && Set(actions.dropFirst(10).map(\.1)) == Set(ended.map(\.id.window)),
             "the 25 ended alerts are closed with Block after the proof")
+        #expect(listed.value <= 16, "answered windows leave the book, got \(listed.value)")
+        await h.step(seconds: 8)
+        #expect(h.status()?.openAlerts.isEmpty == true)
         await h.stop(listener, run)
     }
 
-    @Test("L02 with 20 hanging judge calls: the policy alert presses meanwhile, then all get a turn")
-    func twentyHangingJudges() async {
+    // MARK: - F10, L08, P14
+
+    @Test(
+        "F10: a wall clock set an hour either way before the alert still gives one press",
+        arguments: [3600, -3600])
+    func wallClockJump(seconds: Int) async {
         let h = Harness()
-        let fixed = h.snapshot(number: 1, pid: 5101)
-        h.addWindow(fixed)
-        h.verifyOK(pid: 5101)
-        for number in 2...21 {
-            let pid = Int32(5100 + number)
-            h.addWindow(h.snapshot(number: UInt64(number), pid: pid, host: "www\(number).site.example"))
-            h.verifyOK(pid: pid, program: ListenerTests.developerProgram)
-        }
-        h.judge.faults.set(.hang, on: .judge)
         let listener = h.makeListener()
         let run = h.start(listener)
         await h.park()
-        await h.judge.faults.waitUntilHung(.judge, count: 20)
-        for _ in 0..<10 where h.presses.count < 1 {
-            await h.step(seconds: 1)
+        await h.step(seconds: 2)
+        h.clock.moveWall(by: .seconds(seconds))
+        h.addWindow(h.snapshot(number: 1, pid: 5101))
+        h.verifyOK(pid: 5101)
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
+        await h.step(seconds: 30)
+        #expect(h.presses.count == 1)
+        #expect(h.journal.state.value.stop == nil)
+        await h.stop(listener, run)
+    }
+
+    @Test("L08: an alert open while the listener is replaced is pressed exactly once by the new one")
+    func openAlertAcrossUpdate() async {
+        let h = Harness()
+        let snap = h.snapshot(number: 1, pid: 5201)
+        h.addWindow(snap)
+        h.verifyOK(pid: 5201)
+        h.windowsFake.state.update { $0.activity = .pointerMoved }
+        let old = h.makeListener()
+        let oldRun = h.start(old)
+        await h.park()
+        await h.stepUntil({ h.status()?.openAlerts.count == 1 }, seconds: 30)
+        await h.step(seconds: 2)
+        #expect(h.presses.isEmpty)
+        await h.stop(old, oldRun)
+
+        let new = h.makeListener()
+        let newRun = h.start(new)
+        await h.park()
+        h.windowsFake.state.update { $0.activity = nil }
+        await h.stepUntil({ h.presses.count == 1 }, seconds: 30)
+        await h.step(seconds: 30)
+        #expect(h.presses == [.press(.allow, snap.id.window)])
+        #expect(h.journal.state.value.stop == nil)
+        await h.stop(new, newRun)
+    }
+
+    @Test("L08: an alert still on screen after its press is not pressed again by the new listener")
+    func pressedAlertAcrossUpdate() async {
+        let h = Harness()
+        let snap = h.snapshot(number: 1, pid: 5301)
+        h.addWindow(snap)
+        h.verifyOK(pid: 5301)
+        // LuLu saved the rule but the window has not closed yet.
+        h.windowsFake.state.update { $0.closesOnPress = false }
+        let old = h.makeListener()
+        let oldRun = h.start(old)
+        await h.park()
+        await h.stepUntil({ h.logLines().contains { $0.verdict == .allow } }, seconds: 30)
+        await h.stop(old, oldRun)
+
+        let new = h.makeListener()
+        let newRun = h.start(new)
+        await h.park()
+        await h.step(seconds: 30)
+        #expect(h.presses.count == 1)
+        #expect(h.status()?.openAlerts.count == 1, "the alert is not lost: it is listed for the owner")
+        await h.stop(new, newRun)
+    }
+
+    @Test("P14: another rule than the one meant stops Coral and notifies exactly once")
+    func conflictStopsAndNotifiesOnce() async {
+        let h = Harness()
+        h.addWindow(h.snapshot(number: 1, pid: 5401))
+        h.addWindow(h.snapshot(number: 2, pid: 5402))
+        h.verifyOK(pid: 5401)
+        h.verifyOK(pid: 5402)
+        h.windows.afterPress = { [weak h] snapshot, action, duration in
+            guard let h else { return }
+            var rule = h.savedRule(for: snapshot, action: action, duration: duration)
+            rule.host = "*"
+            h.rules.state.update { $0.append(rule) }
         }
-        await h.spin { h.presses.count == 1 }
-        #expect(
-            h.presses == [.press(.allow, fixed.id.window)],
-            "the policy alert is pressed while every judge call hangs, without waiting for them")
-        h.judge.faults.release(.judge)
-        for _ in 0..<60 where h.presses.count < 21 {
-            await h.step(seconds: 1)
-        }
-        await h.spin { h.presses.count == 21 }
-        #expect(h.presses.count == 21, "every judged alert gets its answer and is pressed")
+        let listener = h.makeListener()
+        let run = h.start(listener)
+        await h.park()
+        await h.stepUntil({ h.journal.state.value.stop != nil }, seconds: 60)
+        await h.step(seconds: 30)
+        #expect(h.presses.count == 1)
+        let stopped = h.notifier.state.value.posted.filter { if case .stopped = $0 { true } else { false } }
+        #expect(stopped.count == 1)
         await h.stop(listener, run)
     }
 }
