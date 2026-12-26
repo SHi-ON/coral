@@ -83,8 +83,8 @@ gh workflow list -R Aureuma/homebrew-coral --all
   them. Read the rule itself (`gh api repos/Aureuma/coral/rulesets/<id>`), not only its name.
 - The tap's `sync` workflow is enabled. GitHub disables a scheduled workflow after 60 days
   without activity.
-- macOS, Xcode and Swift are current stable releases and match the pins in the workflows and the
-  README.
+- macOS, Xcode and Swift are current stable releases and match the pins in the workflows,
+  the README and [setup.md](setup.md).
 - The tap commit pinned in CI includes the latest change to the tap's formula template and
   `scripts/smoke.rb`.
 - The live cases in [test-cases-live.md](test-cases-live.md) that the release relies on have
@@ -213,18 +213,18 @@ without the tap or a cached package:
 ```sh
 brew install aureuma/coral/coral
 brew test aureuma/coral/coral
-"$(brew --prefix aureuma/coral/coral)/bin/coral" --version
+coral --version
 ```
 
-`brew` gives you the command line program in the Homebrew prefix. The app that answers alerts is
-a separate copy, `~/Applications/Coral.app/Contents/MacOS/coral`, made by `install`. Check both
-versions when you test an upgrade.
+`brew` gives you the command line program. The app that answers alerts is a separate copy, made
+by `coral install`; when you test an upgrade, `coral status` must not report different versions.
 
-After the first release, remove the "does not work yet" notes from both READMEs.
+In the release commit of the first release, delete the README line marked
+`remove-at-first-release`. After it, remove the "does not work yet" note from the tap's README.
 
 ### 8. Move existing installations
 
-Follow [Updating](../README.md#updating) in the README, including its backup. Keep the app path,
+Follow [Updating](setup.md#updating) in the setup guide, including its backup. Keep the app path,
 the signing team and the data folder. Then compare the signature, the policy, earlier decisions
 (`log ID`), a saved stop, the background job and the permission. If something differs, leave Coral
 switched off and roll back: restore the saved app to the same path, and never put an older ledger
