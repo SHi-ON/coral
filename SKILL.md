@@ -9,18 +9,15 @@ Coral presses Allow or Block in the alerts of the LuLu firewall for the owner of
 action opens or breaks a network connection. Read freely, and change nothing without the owner's
 explicit approval.
 
-## Which `coral` to run
-
-In this file `coral` means the binary inside the installed app:
+## Before you start
 
 ```sh
-app="$HOME/Applications/Coral.app"
-coral="$app/Contents/MacOS/coral"
-codesign --verify --strict --deep "$app" && "$coral" --version
+codesign --verify --strict --deep ~/Applications/Coral.app && coral --version && coral status
 ```
 
-A `coral` found on `PATH`, in a Homebrew prefix or in a source checkout can be another version.
-If the signature check fails, or there is no app, stop and tell the owner.
+If the signature check fails, or there is no app, stop and tell the owner. If `status` says that
+the app and the command differ in version, tell the owner; the fix is `coral install`, which needs
+their approval.
 
 ## Rules
 
@@ -41,12 +38,12 @@ If the signature check fails, or there is no app, stop and tell the owner.
 These commands change nothing.
 
 ```sh
-"$coral" status --json
-"$coral" log --left --limit 10          # alerts Coral left for the owner
-"$coral" log 41                         # one entry and its history
-"$coral" policy path
-"$coral" policy check                   # or: policy check FILE
-"$coral" rules list example.com --json  # LuLu's saved rules; keep the filter narrow
+coral status --json
+coral log --left --limit 10          # alerts Coral left for the owner
+coral log 41                         # one entry and its history
+coral policy path
+coral policy check                   # or: policy check FILE
+coral rules list example.com --json  # LuLu's saved rules; keep the filter narrow
 ```
 
 `log` fails with `no ledger` when Coral has recorded nothing yet.
@@ -93,12 +90,12 @@ and programs Coral cannot verify are left before any of these. `docs/policy.md` 
 `allow ID`, `block ID` and `undo ID` change what Coral will do. An open alert can be answered
 again at once, so treat each of them like pressing the button.
 
-1. Read the entry: `"$coral" log 41`.
+1. Read the entry: `coral log 41`.
 2. Tell the owner the program, its signer, the host, the port and the action you propose, and ask.
    The display cuts long paths to their last 59 characters and long names to 40. If anything that
    tells two programs apart is cut or missing, the owner has to verify it first.
 3. Read the entry again, then run the one command once.
-4. Check `"$coral" log 41`, `"$coral" status --json` and `"$coral" rules list HOST --json`.
+4. Check `coral log 41`, `coral status --json` and `coral rules list HOST --json`.
 
 With several IDs, some can succeed and others fail; the command then exits 1 and names the
 failures. `undo` removes only the owner's recorded decision. It never removes a LuLu rule; that is
@@ -109,8 +106,8 @@ done in LuLu's Rules window.
 For a decision nobody expected, doubt about what happened, or maintenance, propose switching off:
 
 ```sh
-"$coral" listen off
-"$coral" status --json
+coral listen off
+coral status --json
 ```
 
 Run it after the owner agrees. Then confirm `switch_on` is false and `journal.intent` is false
@@ -129,7 +126,7 @@ reinstall or restart it unasked.
 Refused allow. The owner asks to allow entry 41, and after confirming the details:
 
 ```console
-$ "$coral" allow 41
+$ coral allow 41
 Error: id 41: refused: policy blocks metrics.example.com:443 (Developer) "ExampleApp" "/Applications/ExampleApp.app/Contents/MacOS/ExampleApp" (telemetry) - edit the policy to allow it
 ```
 
