@@ -4,6 +4,9 @@ Coral answers the connection alerts of the [LuLu](https://github.com/objective-s
 for you. It is for Mac users who run LuLu and are tired of clicking Allow or Block: your policy
 decides what it can, an AI judge takes the rest, and what neither can settle stays open for you.
 
+Coral presses Allow and Block in LuLu for you, so a wrong decision can let a connection through or
+break a program you need. Read [what can go wrong](#what-can-go-wrong) before you turn it on.
+
 ```sh
 brew install aureuma/coral/coral
 coral install
