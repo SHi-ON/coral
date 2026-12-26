@@ -176,7 +176,7 @@ private struct Crash: Error {}
     func freshInstall() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         let driver = FakeServiceDriver()
         let installer = makeInstaller(
             home: home, layout: layout, driver: driver,
@@ -205,7 +205,7 @@ private struct Crash: Error {}
     func defaultPolicyModes() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         let coralPaths = paths(home: home, layout: layout)
         let policyFolder = coralPaths.policy.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: policyFolder, withIntermediateDirectories: true)
@@ -226,7 +226,7 @@ private struct Crash: Error {}
         // A fresh install creates the policy folder at 0700.
         let freshFolder = try TemporaryFolder()
         let freshHome = freshFolder.url
-        let freshLayout = InstallLayout.final(home: freshHome)
+        let freshLayout = InstallLayout.former(home: freshHome)
         let freshPaths = paths(home: freshHome, layout: freshLayout)
         let freshInstaller = makeInstaller(
             home: freshHome, layout: freshLayout, driver: FakeServiceDriver(),
@@ -240,7 +240,7 @@ private struct Crash: Error {}
     func policyNeverOverwritten() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         let coralPaths = paths(home: home, layout: layout)
         try FileManager.default.createDirectory(
             at: coralPaths.policy.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -264,7 +264,7 @@ private struct Crash: Error {}
     func switchSurvivesReinstall() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         let firstDriver = FakeServiceDriver()
         let first = makeInstaller(
             home: home, layout: layout, driver: firstDriver,
@@ -305,7 +305,7 @@ private struct Crash: Error {}
     func interruptedSwapRecovers(_ step: SwapStep) throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         let coralPaths = paths(home: home, layout: layout)
         let first = makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
@@ -351,7 +351,7 @@ private struct Crash: Error {}
     private func incompatibleRefused(_ kind: Incompatible) throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         _ = try makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
             source: try source(in: folder, content: "v1")
@@ -387,7 +387,7 @@ private struct Crash: Error {}
     func adHocReplaced() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         let signer = FakeSigner()
         signer.state.update {
             $0.old = FakeSigner.adHoc
@@ -408,7 +408,7 @@ private struct Crash: Error {}
     func refusalAfterInterruption(_ step: SwapStep) throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         _ = try makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
             source: try source(in: folder, content: "v1")
@@ -437,16 +437,177 @@ private struct Crash: Error {}
         let folder = try TemporaryFolder()
         let home = folder.url
         let data = home.appending(path: "other-data")
-        let layout = InstallLayout(app: InstallLayout.final(home: home).app, dataDirectory: data)
+        let layout = InstallLayout(app: InstallLayout.former(home: home).app, dataDirectory: data)
         _ = try makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
             source: try source(in: folder, content: "v1")
         ).install()
         try FileManager.default.moveItem(at: layout.app, to: layout.backupApp)
 
-        let found = InstalledApp.layoutToInstall(app: nil, dataDirectory: nil, running: nil, home: home)
+        let found = InstalledApp.layoutToInstall(
+            app: nil, dataDirectory: nil, running: nil, home: home,
+            applications: home.appending(path: "Applications"))
 
         #expect(found.dataDirectory?.path() == data.path())
+    }
+
+    /// A Coral installed in `~/Applications` and switched on, and where it goes now.
+    private struct Move {
+        let folder: TemporaryFolder
+        let home: URL
+        let old: InstallLayout
+        let new: InstallLayout
+        let oldDriver = FakeServiceDriver()
+        let newDriver = FakeServiceDriver()
+        let forgotten = Locked<[String]>([])
+
+        init() throws {
+            folder = try TemporaryFolder()
+            home = folder.url.appending(path: "home")
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            old = InstallLayout.former(home: home)
+            new = InstallLayout.final(in: folder.url.appending(path: "System"))
+        }
+    }
+
+    private func installed(_ move: Move) throws {
+        _ = try makeInstaller(
+            home: move.home, layout: move.old, driver: move.oldDriver,
+            source: try source(in: move.folder, content: "old")
+        ).install()
+        try setSwitch(true, home: move.home, layout: move.old)
+    }
+
+    private func mover(
+        _ move: Move, source: URL, signer: FakeSigner = FakeSigner(),
+        onStep: @escaping @Sendable (SwapStep) throws -> Void = { _ in }
+    ) -> CoralInstaller {
+        let forgotten = move.forgotten
+        return CoralInstaller(
+            layout: move.new, home: move.home, sourceExecutable: source, identity: developerIdentity,
+            signer: signer,
+            service: ListenerService(layout: move.new, driver: move.newDriver),
+            formerService: ListenerService(layout: move.old, driver: move.oldDriver),
+            forget: { app in forgotten.update { $0.append(app.path) } },
+            onStep: onStep)
+    }
+
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path()) }
+
+    private func expectOldStillInUse(_ move: Move) throws {
+        #expect(try binaryText(at: move.old) == "old")
+        #expect(!exists(move.new.app))
+        #expect(move.oldDriver.state.value.status == .enabled)
+        #expect(move.newDriver.state.value.status == .notRegistered)
+        #expect(try switchIsOn(home: move.home, layout: move.old))
+    }
+
+    @Test("A Coral in ~/Applications moves: one app, one job, same policy and switch, no old link")
+    func move() throws {
+        let move = try Move()
+        try installed(move)
+        let policy = paths(home: move.home, layout: move.new).policy
+        try Data("the owner's policy".utf8).write(to: policy)
+        let brew = try homebrew(in: move.folder, version: "9.0.0", content: "new")
+
+        let lines = try mover(move, source: brew.keg).install()
+
+        #expect(!exists(move.old.app))
+        #expect(try binaryText(at: move.new) == "new")
+        #expect(move.oldDriver.state.value.status == .notRegistered)
+        #expect(move.newDriver.state.value.status == .enabled)
+        #expect(move.forgotten.value == [move.old.app.path])
+        #expect(!linkExists(home: move.home))
+        #expect(try switchIsOn(home: move.home, layout: move.new))
+        #expect(try String(contentsOf: policy, encoding: .utf8) == "the owner's policy")
+        #expect(lines.contains("switch unchanged: on"))
+        #expect(lines.contains { $0.hasPrefix("moved Coral from ") })
+    }
+
+    @Test("Without Homebrew a move points the coral link at the new app")
+    func moveRelinks() throws {
+        let move = try Move()
+        try installed(move)
+
+        _ = try mover(move, source: try source(in: move.folder, content: "new")).install()
+
+        #expect(
+            try linkTarget(home: move.home)
+                == move.new.app.appending(path: "Contents/MacOS/coral").path())
+    }
+
+    @Test("A folder that cannot be written stops the move before anything changes")
+    func notWritable() throws {
+        let move = try Move()
+        try installed(move)
+        let system = move.new.app.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: system, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555])
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: system.path())
+        }
+
+        let error = #expect(throws: InstallError.self) {
+            try mover(move, source: try source(in: move.folder, content: "new")).install()
+        }
+
+        #expect(error?.description.contains("is not writable") == true)
+        #expect(error?.description.contains("--app") == true)
+        #expect(move.oldDriver.state.value.unregisterCalls == 0)
+        try expectOldStillInUse(move)
+    }
+
+    @Test("A new app of another team does not take over from the old one")
+    func moveKeepsAccess() throws {
+        let move = try Move()
+        try installed(move)
+        let signer = FakeSigner()
+        signer.state.update { $0.new = FakeSigner.team("OTHERTEAM02") }
+
+        #expect(throws: AppBundleError.self) {
+            try mover(move, source: try source(in: move.folder, content: "new"), signer: signer).install()
+        }
+
+        #expect(move.oldDriver.state.value.unregisterCalls == 0)
+        try expectOldStillInUse(move)
+    }
+
+    @Test("A new job that cannot be registered sends the move back")
+    func moveRegistrationFails() throws {
+        let move = try Move()
+        try installed(move)
+        move.newDriver.state.update { $0.failRegister = true }
+
+        let error = #expect(throws: InstallError.self) {
+            try mover(move, source: try source(in: move.folder, content: "new")).install()
+        }
+
+        #expect(error?.description.contains("stays in use") == true)
+        try expectOldStillInUse(move)
+        #expect(
+            try linkTarget(home: move.home)
+                == move.old.app.appending(path: "Contents/MacOS/coral").path())
+    }
+
+    @Test(
+        "A move broken off at any step leaves an app, and the next install finishes it",
+        arguments: [SwapStep.stagingReady, .oldMovedAside, .newMovedIn, .installedVerified])
+    func moveBrokenOff(step: SwapStep) throws {
+        let move = try Move()
+        try installed(move)
+        let new = try source(in: move.folder, content: "new")
+
+        #expect(throws: Crash.self) {
+            try mover(move, source: new, onStep: { if $0 == step { throw Crash() } }).install()
+        }
+        #expect(try binaryText(at: move.old) == "old")
+
+        _ = try mover(move, source: new).install()
+
+        #expect(!exists(move.old.app))
+        #expect(try binaryText(at: move.new) == "new")
+        #expect(move.newDriver.state.value.status == .enabled)
+        #expect(try switchIsOn(home: move.home, layout: move.new))
     }
 
     /// A Homebrew prefix with Coral in its keg and the `opt` and `bin` links.
@@ -481,7 +642,7 @@ private struct Crash: Error {}
     func homebrewInstall() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         _ = try makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
             source: try source(in: folder, content: "v1")
@@ -522,7 +683,7 @@ private struct Crash: Error {}
         let brew = try homebrew(in: folder, version: "0.3.0", content: "v1")
 
         let lines = try makeInstaller(
-            home: home, layout: .final(home: home), driver: FakeServiceDriver(), source: brew.keg
+            home: home, layout: .former(home: home), driver: FakeServiceDriver(), source: brew.keg
         ).install()
 
         #expect(try String(contentsOf: link, encoding: .utf8) == "mine")
@@ -548,7 +709,7 @@ private struct Crash: Error {}
     func installedAppPointsToHomebrew() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         _ = try makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
             source: try source(in: folder, content: "v1")
@@ -571,7 +732,7 @@ private struct Crash: Error {}
     func secondInstallationLeavesFirstAlone() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let final = InstallLayout.final(home: home)
+        let final = InstallLayout.former(home: home)
         let finalDriver = FakeServiceDriver()
         let first = makeInstaller(
             home: home, layout: final, driver: finalDriver,
@@ -625,7 +786,7 @@ private struct Crash: Error {}
     func adHocWarnsAndLeavesSwitchAlone() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
 
         let fresh = makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(), identity: .adHoc,
@@ -647,7 +808,7 @@ private struct Crash: Error {}
     func uninstallKeepsPolicyLedgerAndBundle() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         let coralPaths = paths(home: home, layout: layout)
         let driver = FakeServiceDriver()
         let installer = makeInstaller(
@@ -682,7 +843,7 @@ private struct Crash: Error {}
     func requiresApprovalReported() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         let driver = FakeServiceDriver()
         driver.state.update { $0.statusAfterRegister = .requiresApproval }
         let installer = makeInstaller(
@@ -700,7 +861,7 @@ private struct Crash: Error {}
     func unregisterFailureLeavesOldApp() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         let first = makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
             source: try source(in: folder, content: "v1"))
@@ -728,7 +889,7 @@ private struct Crash: Error {}
     func brokenOldProgram() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         _ = try makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
             source: try source(in: folder, content: "v1")
@@ -759,7 +920,7 @@ private struct Crash: Error {}
     func unstoppableJob() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         _ = try makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
             source: try source(in: folder, content: "v1")
@@ -782,7 +943,7 @@ private struct Crash: Error {}
     func failedSwapRegistersAgain() throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         _ = try makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
             source: try source(in: folder, content: "v1")
@@ -804,7 +965,7 @@ private struct Crash: Error {}
     func failedRegistrationKeepsTheLines(swapFails: Bool) throws {
         let folder = try TemporaryFolder()
         let home = folder.url
-        let layout = InstallLayout.final(home: home)
+        let layout = InstallLayout.former(home: home)
         _ = try makeInstaller(
             home: home, layout: layout, driver: FakeServiceDriver(),
             source: try source(in: folder, content: "v1")
@@ -838,7 +999,7 @@ private struct Crash: Error {}
     private func install(_ folder: TemporaryFolder) throws -> [String] {
         let source = folder.url.appending(path: "source")
         try program("new").write(to: source)
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         return try CoralInstaller(
             layout: layout, home: folder.url, sourceExecutable: source, identity: .adHoc,
             signer: FakeSigner(), service: ListenerService(layout: layout, driver: FakeServiceDriver())
@@ -886,6 +1047,6 @@ private struct Crash: Error {}
         #expect(try String(contentsOf: link, encoding: .utf8) == "#!/bin/sh\necho other\n")
         #expect(
             !FileManager.default.fileExists(
-                atPath: InstallLayout.final(home: folder.url).app.path))
+                atPath: InstallLayout.former(home: folder.url).app.path))
     }
 }

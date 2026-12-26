@@ -27,7 +27,7 @@ public struct CommandContext: Sendable {
         let homeURL = URL(filePath: home)
         return CommandContext(
             paths: CommandSupport.paths(home: homeURL, dataDirectory: dataDirectory, installed: installed),
-            home: home, layout: installed?.layout ?? .final(home: homeURL))
+            home: home, layout: installed?.layout ?? InstalledApp.defaultLayout(home: homeURL))
     }
 }
 

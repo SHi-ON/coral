@@ -11,6 +11,11 @@ public struct InstallError: Error, Equatable, CustomStringConvertible {
 
 /// One `coral install` or `coral uninstall` run against one layout.
 ///
+/// A Coral that is still in `~/Applications` moves to the layout: the new app is built and checked
+/// against the old one's signature first, the old job is unregistered, the new app is put in place
+/// and its job registered, and only then the old app is removed. Until then any failure leaves the
+/// old app in use.
+///
 /// Install writes the starter policy only when none exists (create-new, never
 /// overwrite), reads the switch from the ledger and then leaves it alone:
 /// nothing here calls `setOn`, so the switch survives an update unchanged and
@@ -31,8 +36,12 @@ public struct CoralInstaller: Sendable {
     public let sourceExecutable: URL
     public let identity: SigningIdentity
 
+    private let former: InstallLayout
     private let signer: any AppBundleSigning
     private let service: ListenerService
+    private let formerService: ListenerService
+    /// Drops a bundle's Launch Services record, so that macOS does not list an app that is gone.
+    private let forget: @Sendable (URL) -> Void
     private let onStep: @Sendable (SwapStep) throws -> Void
 
     public init(
@@ -42,6 +51,8 @@ public struct CoralInstaller: Sendable {
         identity: SigningIdentity,
         signer: (any AppBundleSigning)? = nil,
         service: ListenerService? = nil,
+        formerService: ListenerService? = nil,
+        forget: @escaping @Sendable (URL) -> Void = CoralInstaller.unregisterFromLaunchServices,
         onStep: @escaping @Sendable (SwapStep) throws -> Void = { _ in }
     ) {
         self.layout = layout
@@ -51,11 +62,62 @@ public struct CoralInstaller: Sendable {
         self.identity = identity
         self.signer = signer ?? CodesignSigner(identity: identity)
         self.service = service ?? ListenerService(layout: layout)
+        former = InstallLayout.former(home: home)
+        self.formerService = formerService ?? ListenerService(layout: former)
+        self.forget = forget
         self.onStep = onStep
     }
 
-    private var binary: URL {
-        layout.app.appending(path: "Contents/MacOS/\(CoralBundle.executableName)")
+    private var binary: URL { Self.binary(in: layout.app) }
+
+    private static func binary(in app: URL) -> URL {
+        app.appending(path: "Contents/MacOS/\(CoralBundle.executableName)")
+    }
+
+    /// Whether this layout takes over from `~/Applications`: it is the final one, somewhere else.
+    private var replacesFormer: Bool {
+        layout.isFinal && !InstalledApp.sameFile(layout.app, former.app)
+    }
+
+    /// The Coral in `~/Applications` that install moves; nil when there is none.
+    public var appToMove: URL? {
+        guard replacesFormer, let installed = InstalledApp(bundle: former.app),
+            installed.dataDirectory == nil
+        else { return nil }
+        return former.app
+    }
+
+    public static func unregisterFromLaunchServices(_ app: URL) {
+        let process = Process()
+        process.executableURL = URL(
+            filePath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+                + "LaunchServices.framework/Support/lsregister")
+        process.arguments = ["-u", app.path(percentEncoded: false)]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        // Best effort: macOS drops the record of a deleted app by itself, only later.
+        guard (try? process.run()) != nil else { return }
+        process.waitUntilExit()
+    }
+
+    /// Throws unless this user can write where the app goes. Coral never asks for more rights
+    /// and never picks another folder by itself.
+    private func checkDestination() throws {
+        let parent = layout.app.deletingLastPathComponent()
+        var folder = parent
+        while !FileManager.default.fileExists(atPath: folder.path(percentEncoded: false)),
+            folder.pathComponents.count > 1
+        {
+            folder.deleteLastPathComponent()
+        }
+        guard !FileManager.default.isWritableFile(atPath: folder.path(percentEncoded: false)) else {
+            return
+        }
+        let own = former.app.path(percentEncoded: false)
+        throw InstallError(
+            "\(parent.path(percentEncoded: false)) is not writable for your user, so nothing was changed. "
+                + "Coral never uses sudo. Run this from an administrator account, or choose a folder "
+                + "you can write to: coral install --app \(Self.shellWord(own))")
     }
 
     private var link: URL { home.appending(path: ".local/bin/coral") }
@@ -63,10 +125,12 @@ public struct CoralInstaller: Sendable {
     /// Installing from the installed app copies the version that is already there. With a
     /// Homebrew copy on this Mac that is refused and points there; without one it is said.
     public static func checkSource(
-        layout: InstallLayout, running: InstalledApp?, homebrew: HomebrewCopy?
+        layout: InstallLayout, running: InstalledApp?, homebrew: HomebrewCopy?, moving: URL? = nil
     ) throws -> String? {
         guard let running,
-            running.app.resolvingSymlinksInPath().path == layout.app.resolvingSymlinksInPath().path
+            [layout.app, moving].compactMap({ $0 }).contains(where: {
+                InstalledApp.sameFile(running.app, $0)
+            })
         else { return nil }
         let version = running.version ?? "unknown"
         guard let homebrew else {
@@ -81,7 +145,10 @@ public struct CoralInstaller: Sendable {
     /// Installs or updates this layout. Returns one line per fact, for the
     /// command to print, and then the next steps.
     public func install() throws -> [String] {
+        try checkDestination()
         var lines = try finishInterruptedSwap()
+        let moving = appToMove
+        let existed = FileManager.default.fileExists(atPath: layout.app.path(percentEncoded: false))
         // From a Homebrew keg, `coral` on PATH is Homebrew's, so no link is made.
         let fromHomebrew = HomebrewCopy(executable: sourceExecutable) != nil
         let linking = layout.makeLink && !fromHomebrew
@@ -103,21 +170,27 @@ public struct CoralInstaller: Sendable {
         }
 
         // The old app's program unregisters itself; after the swap the new one registers.
-        let removal = OSAllocatedUnfairLock<ListenerService.Removal?>(initialState: nil)
-        let updating = FileManager.default.fileExists(atPath: layout.app.path(percentEncoded: false))
+        let removals = OSAllocatedUnfairLock<[ListenerService.Removal]>(initialState: [])
+        let updating = existed || moving != nil
         do {
-            try AppBundleInstaller(layout: layout, signer: signer).install(
+            try AppBundleInstaller(layout: layout, signer: signer, previous: moving).install(
                 sourceExecutable: sourceExecutable,
                 beforeSwap: {
-                    let removed = try service.unregister()
-                    removal.withLock { $0 = removed }
+                    if moving != nil {
+                        let removed = try formerService.unregister()
+                        removals.withLock { $0.append(removed) }
+                    }
+                    if existed || moving == nil {
+                        let removed = try service.unregister()
+                        removals.withLock { $0.append(removed) }
+                    }
                 },
                 onStep: onStep)
         } catch {
-            // The old app is back, so its job comes back too.
-            if updating, removal.withLock({ $0 }) == .unregistered {
+            // The old app is still or again there, so its job comes back too.
+            if updating, removals.withLock({ $0.contains(.unregistered) }) {
                 do {
-                    _ = try service.register()
+                    _ = try (existed ? service : formerService).register()
                 } catch let second {
                     throw failure(
                         ["\(error)", "the old job could not be registered again: \(second)"],
@@ -128,23 +201,85 @@ public struct CoralInstaller: Sendable {
         }
 
         var stale = false
-        if updating, case .stopped(let reason) = removal.withLock({ $0 }) {
-            stale = true
-            lines.append(
-                "note: the old program could not unregister its job (\(reason)), so the job was stopped")
+        if updating {
+            for case .stopped(let reason) in removals.withLock({ $0 }) {
+                stale = true
+                lines.append(
+                    "note: the old program could not unregister its job (\(reason)), so the job was stopped"
+                )
+            }
         }
         do {
-            lines.append(registrationLine(try service.register(replacingStale: stale)))
-            if linking { lines += try makeLink() }
-            if layout.makeLink && fromHomebrew { lines += try removeOwnLink() }
+            let status = try service.register(replacingStale: stale)
+            if moving != nil, status != .enabled, status != .requiresApproval {
+                throw ListenerServiceError("macOS does not list the job after registering it")
+            }
+            lines.append(registrationLine(status))
+        } catch {
+            guard let moving, !existed else {
+                throw failure(["the new app is in place, but: \(error)"], after: lines, switchLine)
+            }
+            throw failure(backOut(to: moving, because: error), after: lines, switchLine)
+        }
+        if let moving { lines += remove(former: moving) }
+
+        do {
+            if linking {
+                lines += try makeLink()
+            } else if layout.makeLink && fromHomebrew {
+                lines += try removeOwnLink()
+            } else if moving != nil, linkPoints(to: Self.binary(in: former.app)) {
+                try remove(link, "link")
+                lines.append("removed link at \(link.path(percentEncoded: false)): its app has moved")
+            }
         } catch {
             throw failure(["the new app is in place, but: \(error)"], after: lines, switchLine)
         }
 
         lines.append(switchLine)
+        if moving != nil {
+            lines.append(
+                "macOS holds the access to LuLu to the app's signature, which is unchanged; "
+                    + "`coral doctor` says whether it came along")
+        }
         // A bare `coral` reaches this installation only from Homebrew or through the link.
         let command = layout.isFinal && (fromHomebrew || linking) ? "coral" : Self.shellWord(binary)
         return lines + Self.nextSteps(command: command, isOn: wasOn)
+    }
+
+    /// The moved app could not take over: it goes again, and the old one gets its job back.
+    private func backOut(to old: URL, because error: any Error) -> [String] {
+        var problems = [
+            "\(old.path(percentEncoded: false)) stays in use: the app could not be moved: \(error)"
+        ]
+        _ = try? service.unregister()
+        forget(layout.app)
+        do {
+            try remove(layout.app, "new app")
+        } catch let second {
+            problems.append("\(second)")
+        }
+        do {
+            _ = try formerService.register(replacingStale: true)
+        } catch let second {
+            problems.append("the old job could not be registered again: \(second)")
+        }
+        return problems
+    }
+
+    /// Removes the app that has moved, once the new one is in place.
+    private func remove(former old: URL) -> [String] {
+        let from = old.path(percentEncoded: false)
+        forget(old)
+        do {
+            try remove(old, "old app")
+        } catch {
+            return ["note: \(error); delete \(from) yourself, the app in use is the new one"]
+        }
+        return [
+            "moved Coral from \(from) to \(layout.app.path(percentEncoded: false)); "
+                + "the policy and records are where they were"
+        ]
     }
 
     static func nextSteps(command: String, isOn: Bool) -> [String] {
@@ -158,19 +293,23 @@ public struct CoralInstaller: Sendable {
     }
 
     private static func shellWord(_ file: URL) -> String {
-        let path = file.path(percentEncoded: false)
+        shellWord(file.path(percentEncoded: false))
+    }
+
+    private static func shellWord(_ path: String) -> String {
         guard path.contains(where: { !($0.isLetter || $0.isNumber || "/._-".contains($0)) }) else {
             return path
         }
         return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// Removes the link only if it is Coral's own into this app; anything else there stays.
+    /// Removes the link only if it is Coral's own, into this app or the one in `~/Applications`;
+    /// anything else there stays.
     private func removeOwnLink() throws -> [String] {
         let path = link.path(percentEncoded: false)
-        if linkPointsToBinary() {
+        if isOwnLink() {
             try remove(link, "link")
-            return ["removed link at \(path): coral is now Homebrew's"]
+            return ["removed link at \(path): coral is now Homebrew's (a shell may need `hash -r`)"]
         }
         guard (try? FileManager.default.attributesOfItem(atPath: path)) != nil else { return [] }
         return ["note: \(path) stays; where it comes first on PATH, coral runs it"]
@@ -179,13 +318,21 @@ public struct CoralInstaller: Sendable {
     /// Recovers a swap an earlier run broke off and registers the job of the app that is there
     /// again, so that a later refusal does not leave it without its listener.
     public func finishInterruptedSwap() throws -> [String] {
-        let bundles = AppBundleInstaller(layout: layout, signer: signer)
-        guard bundles.isInterrupted else { return [] }
-        try bundles.recover()
-        guard InstalledApp(bundle: layout.app) != nil else { return [] }
+        var places = [(layout, service)]
+        if replacesFormer { places.append((former, formerService)) }
+        var interrupted = false
+        for (place, _) in places {
+            let bundles = AppBundleInstaller(layout: place, signer: signer)
+            guard bundles.isInterrupted else { continue }
+            try bundles.recover()
+            interrupted = true
+        }
+        guard interrupted,
+            let (_, job) = places.first(where: { InstalledApp(bundle: $0.0.app) != nil })
+        else { return [] }
         let recovered = "an earlier update had been interrupted; recovered the app"
         do {
-            return [recovered, registrationLine(try service.register())]
+            return [recovered, registrationLine(try job.register())]
         } catch {
             return [recovered, "note: its job could not be registered again: \(error)"]
         }
@@ -215,7 +362,7 @@ public struct CoralInstaller: Sendable {
             lines.append("removed job plist at \(plist.path(percentEncoded: false))")
         }
 
-        if linkPointsToBinary() {
+        if isOwnLink() {
             try remove(link, "link")
             lines.append("removed link at \(link.path(percentEncoded: false))")
         }
@@ -272,7 +419,7 @@ public struct CoralInstaller: Sendable {
     private func checkLinkPlace() throws {
         let path = link.path(percentEncoded: false)
         // `fileExists` follows links, so a dangling one counts as free.
-        guard FileManager.default.fileExists(atPath: path), !linkPointsToBinary() else { return }
+        guard FileManager.default.fileExists(atPath: path), !isOwnLink() else { return }
         guard Self.isCoralProgram(link.resolvingSymlinksInPath()) else {
             throw InstallError(
                 "\(path) is not a program Coral recognizes as its own, so it stays; "
@@ -311,7 +458,7 @@ public struct CoralInstaller: Sendable {
         try checkLinkPlace()
         var moved: [String] = []
         if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: path) {
-            if resolvesToBinary(destination) { return linked }
+            if resolves(destination, to: binary) { return linked }
             try remove(link, "link")
         } else if FileManager.default.fileExists(atPath: path) {
             var aside = path + ".older"
@@ -335,23 +482,27 @@ public struct CoralInstaller: Sendable {
         return moved + linked
     }
 
-    private func linkPointsToBinary() -> Bool {
+    /// Whether the link is Coral's own: into this app, or into the one it took over from.
+    private func isOwnLink() -> Bool {
+        linkPoints(to: binary) || (replacesFormer && linkPoints(to: Self.binary(in: former.app)))
+    }
+
+    private func linkPoints(to program: URL) -> Bool {
         guard
             let destination = try? FileManager.default.destinationOfSymbolicLink(
                 atPath: link.path(percentEncoded: false))
         else { return false }
-        return resolvesToBinary(destination)
+        return resolves(destination, to: program)
     }
 
-    private func resolvesToBinary(_ destination: String) -> Bool {
+    private func resolves(_ destination: String, to program: URL) -> Bool {
         let url: URL
         if destination.hasPrefix("/") {
             url = URL(filePath: destination)
         } else {
             url = link.deletingLastPathComponent().appending(path: destination)
         }
-        return url.resolvingSymlinksInPath().path(percentEncoded: false)
-            == binary.resolvingSymlinksInPath().path(percentEncoded: false)
+        return InstalledApp.sameFile(url, program)
     }
 
     private func remove(_ url: URL, _ what: String) throws {

@@ -67,10 +67,39 @@ import Testing
     @Test("Without an installed app, install and uninstall mean the final one")
     func finalDefaults() throws {
         let folder = try TemporaryFolder()
-        let layout = InstalledApp.layoutToInstall(
-            app: nil, dataDirectory: nil, running: nil, home: folder.url)
+        let applications = folder.url.appending(path: "System")
+        let install = InstalledApp.layoutToInstall(
+            app: nil, dataDirectory: nil, running: nil, home: folder.url, applications: applications)
+        let uninstall = InstalledApp.layoutToUninstall(
+            app: nil, dataDirectory: nil, running: nil, home: folder.url, applications: applications)
 
-        #expect(layout == .final(home: folder.url))
+        #expect(install == .final(in: applications))
+        #expect(uninstall == .final(in: applications))
+        #expect(InstallLayout.final().app.path == "/Applications/Coral.app")
+    }
+
+    @Test("A Coral still in ~/Applications is found there, and install leaves that place")
+    func formerApp() throws {
+        let folder = try TemporaryFolder()
+        let applications = folder.url.appending(path: "System")
+        let former = InstallLayout.former(home: folder.url)
+        let contents = former.app.appending(path: "Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.shi-on.coral"], format: .xml, options: 0
+        ).write(to: contents.appending(path: "Info.plist"))
+        let running = InstalledApp(bundle: former.app)
+
+        let install = InstalledApp.layoutToInstall(
+            app: nil, dataDirectory: nil, running: running, home: folder.url, applications: applications)
+        let uninstall = InstalledApp.layoutToUninstall(
+            app: nil, dataDirectory: nil, running: nil, home: folder.url, applications: applications)
+        let chosen = InstalledApp.layoutToInstall(
+            app: former.app, dataDirectory: nil, running: nil, home: folder.url, applications: applications)
+
+        #expect(install == .final(in: applications))
+        #expect(uninstall.app == former.app)
+        #expect(chosen.app == former.app)
     }
 
     @Test("A bundle of another program is not an installed Coral")

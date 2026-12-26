@@ -56,12 +56,30 @@ public struct InstalledApp: Equatable, Sendable {
         Bundle.main.executableURL.flatMap { containing(executable: $0) }
     }
 
-    /// The layout `install` works on: the options, else what the running app or the app already
-    /// at that path says about itself. Only the app named Coral gets the `coral` link.
-    public static func layoutToInstall(
-        app: URL?, dataDirectory: URL?, running: InstalledApp?, home: URL
+    /// Where the installed app is: in `/Applications`, else still in `~/Applications`. With neither,
+    /// where it would go.
+    public static func defaultLayout(
+        home: URL, applications: URL = InstallLayout.applications
     ) -> InstallLayout {
-        let target = app ?? running?.app ?? InstallLayout.final(home: home).app
+        let current = InstallLayout.final(in: applications)
+        let former = InstallLayout.former(home: home)
+        if InstalledApp(bundle: current.app) == nil, InstalledApp(bundle: former.app) != nil {
+            return former
+        }
+        return current
+    }
+
+    /// The layout `install` works on: the options, else what the running app or the app already
+    /// at that path says about itself. An app running from `~/Applications` is not kept there.
+    /// Only the app named Coral gets the `coral` link.
+    public static func layoutToInstall(
+        app: URL?, dataDirectory: URL?, running: InstalledApp?, home: URL,
+        applications: URL = InstallLayout.applications
+    ) -> InstallLayout {
+        let former = InstallLayout.former(home: home).app
+        var kept = running
+        if let running, running.dataDirectory == nil, sameFile(running.app, former) { kept = nil }
+        let target = app ?? kept?.app ?? InstallLayout.final(in: applications).app
         // An interrupted swap may have left the app only as its backup.
         let installed =
             InstalledApp(bundle: target) ?? InstalledApp(bundle: InstallLayout(app: target).backupApp)
@@ -74,11 +92,16 @@ public struct InstalledApp: Equatable, Sendable {
     /// The layout `uninstall` works on: the installed bundle's own record comes first, because it
     /// names the job that was registered.
     public static func layoutToUninstall(
-        app: URL?, dataDirectory: URL?, running: InstalledApp?, home: URL
+        app: URL?, dataDirectory: URL?, running: InstalledApp?, home: URL,
+        applications: URL = InstallLayout.applications
     ) -> InstallLayout {
-        let target = app ?? running?.app ?? InstallLayout.final(home: home).app
+        let target = app ?? running?.app ?? defaultLayout(home: home, applications: applications).app
         return InstalledApp(bundle: target)?.layout
             ?? InstallLayout(app: target, dataDirectory: dataDirectory)
+    }
+
+    static func sameFile(_ one: URL, _ other: URL) -> Bool {
+        one.resolvingSymlinksInPath().path == other.resolvingSymlinksInPath().path
     }
 
     private static func plist(_ url: URL) -> [String: Any]? {

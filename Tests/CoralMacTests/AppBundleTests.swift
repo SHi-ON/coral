@@ -81,7 +81,7 @@ private struct Crash: Error {}
     @Test("A temporary build has the bundle structure, versions and the sealed service plist")
     func structure() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         let signer = FakeSigner()
         try install(layout, signer: signer, content: "the binary", in: folder)
 
@@ -120,7 +120,7 @@ private struct Crash: Error {}
     @Test("The app has its icon at every size, and Info.plist names it")
     func icon() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         try install(layout, signer: FakeSigner(), content: "the binary", in: folder)
         let info = try plist(at: layout.app.appending(path: "Contents/Info.plist"))
         let name = try #require(info["CFBundleIconFile"] as? String)
@@ -138,7 +138,7 @@ private struct Crash: Error {}
     @Test("The app carries a license notice for every pinned package")
     func licenses() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         try install(layout, signer: FakeSigner(), content: "the binary", in: folder)
         let notices = try String(
             contentsOf: layout.app.appending(path: "Contents/Resources/Licenses.txt"), encoding: .utf8)
@@ -178,7 +178,7 @@ private struct Crash: Error {}
         #expect(SigningIdentity.adHoc.requirement == nil)
 
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         let signer = FakeSigner(identity: identity)
         try install(layout, signer: signer, content: "one", in: folder)
         try install(layout, signer: signer, content: "two", in: folder)
@@ -277,7 +277,7 @@ private struct Crash: Error {}
     @Test("The installed team is read from the app, else from the backup of an interrupted swap")
     func installedTeam() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         let signer = FakeSigner()
         let installer = AppBundleInstaller(layout: layout, signer: signer)
         #expect(try installer.installedTeam() == nil)
@@ -321,7 +321,7 @@ private struct Crash: Error {}
     @Test("A signing failure leaves the old app untouched and no staging behind")
     func signingFailure() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         try install(layout, signer: FakeSigner(), content: "old", in: folder)
 
         let failing = FakeSigner()
@@ -337,7 +337,7 @@ private struct Crash: Error {}
     @Test("A verification failure of the staging bundle leaves the old app untouched")
     func stagingVerificationFailure() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         try install(layout, signer: FakeSigner(), content: "old", in: folder)
 
         let failing = FakeSigner()
@@ -352,7 +352,7 @@ private struct Crash: Error {}
     @Test("A refusal at the last point before the swap leaves the old app untouched")
     func beforeSwapFailure() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         try install(layout, signer: FakeSigner(), content: "old", in: folder)
 
         let installer = AppBundleInstaller(layout: layout, signer: FakeSigner())
@@ -369,7 +369,7 @@ private struct Crash: Error {}
     @Test("A bundle that fails verification after the swap rolls back to the old app")
     func installedVerificationFailureRollsBack() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         try install(layout, signer: FakeSigner(), content: "old", in: folder)
 
         let failing = FakeSigner()
@@ -386,7 +386,7 @@ private struct Crash: Error {}
     ])
     func breakAtEachStep(_ step: SwapStep) throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         try install(layout, signer: FakeSigner(), content: "old", in: folder)
 
         let installer = AppBundleInstaller(layout: layout, signer: FakeSigner())
@@ -410,7 +410,7 @@ private struct Crash: Error {}
     @Test("The next install recovers an interrupted swap before building its own")
     func nextInstallRecovers() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         try install(layout, signer: FakeSigner(), content: "old", in: folder)
 
         let crashed = AppBundleInstaller(layout: layout, signer: FakeSigner())
@@ -432,8 +432,8 @@ private struct Crash: Error {}
     func realRequirement() throws {
         let folder = try TemporaryFolder()
         let signer = CodesignSigner(identity: .adHoc)
-        let first = InstallLayout.final(home: folder.url.appending(path: "first"))
-        let second = InstallLayout.final(home: folder.url.appending(path: "second"))
+        let first = InstallLayout.former(home: folder.url.appending(path: "first"))
+        let second = InstallLayout.former(home: folder.url.appending(path: "second"))
         try AppBundleInstaller(layout: first, signer: signer)
             .install(sourceExecutable: URL(filePath: "/usr/bin/true"))
         try AppBundleInstaller(layout: second, signer: signer)
@@ -450,7 +450,7 @@ private struct Crash: Error {}
     @Test("An ad hoc signed temporary bundle passes strict verification")
     func adHocBundleVerifies() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         let signer = CodesignSigner(identity: .adHoc)
         try AppBundleInstaller(layout: layout, signer: signer)
             .install(sourceExecutable: URL(filePath: "/usr/bin/true"))

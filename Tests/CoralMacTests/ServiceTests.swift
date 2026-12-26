@@ -61,7 +61,7 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
         _ driver: FakeServiceDriver, layout: InstallLayout? = nil
     ) -> ListenerService {
         ListenerService(
-            layout: layout ?? .final(home: URL(filePath: "/Users/someone")), driver: driver)
+            layout: layout ?? .former(home: URL(filePath: "/Users/someone")), driver: driver)
     }
 
     @Test("Every SMAppService status maps to a service status")
@@ -74,7 +74,7 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
 
     /// An installed bundle whose program is a stand-in that answers, breaks or hangs.
     private func installed(_ folder: TemporaryFolder, program: String?) throws -> InstallLayout {
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         let macOS = layout.app.appending(path: "Contents/MacOS")
         try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
         try PropertyListSerialization.data(
@@ -183,7 +183,7 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
     @Test("The sealed plist carries exactly the decided keys and no log path")
     func plistContents() throws {
         let home = URL(filePath: "/Users/someone")
-        let final = ListenerServicePlist.dictionary(layout: .final(home: home))
+        let final = ListenerServicePlist.dictionary(layout: .former(home: home))
         #expect(
             Set(final.keys) == [
                 "Label", "BundleProgram", "ProgramArguments", "RunAtLoad", "KeepAlive",
@@ -210,7 +210,7 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
     @Test("The final and test layouts never collide in app, data dir or label")
     func twoLayouts() {
         let home = URL(filePath: "/Users/someone")
-        let final = InstallLayout.final(home: home)
+        let final = InstallLayout.former(home: home)
         let test = InstallLayout(
             app: home.appending(path: "Applications/Pebble Cove.app"),
             dataDirectory: home.appending(path: "test-data"), makeLink: false)
@@ -235,7 +235,7 @@ private final class FakeServiceDriver: ListenerServiceDriving, Sendable {
     @Test("The job unregisters before the swap and registers from the installed app")
     func unregisterBeforeReplace() throws {
         let folder = try TemporaryFolder()
-        let layout = InstallLayout.final(home: folder.url)
+        let layout = InstallLayout.former(home: folder.url)
         let log = Locked<[String]>([])
         let driver = FakeServiceDriver(log: log)
         driver.state.update { $0.status = .enabled }

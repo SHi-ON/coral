@@ -10,7 +10,7 @@ public enum CoralBundle {
     public static let finalServiceLabel = "com.shi-on.coral.listener"
 }
 
-/// Where one installation goes. The final layout is `~/Applications/Coral.app` with the default
+/// Where one installation goes. The final layout is `/Applications/Coral.app` with the default
 /// data folder and the `coral` link. A test layout uses another app name, its own `--data-dir`
 /// and no link, so its job and data never collide with the version in use.
 public struct InstallLayout: Equatable, Sendable {
@@ -24,8 +24,15 @@ public struct InstallLayout: Equatable, Sendable {
         self.makeLink = makeLink
     }
 
-    public static func final(home: URL) -> InstallLayout {
-        InstallLayout(app: home.appending(path: "Applications/Coral.app"))
+    public static let applications = URL(filePath: "/Applications", directoryHint: .isDirectory)
+
+    public static func final(in applications: URL = InstallLayout.applications) -> InstallLayout {
+        InstallLayout(app: applications.appending(path: "Coral.app"))
+    }
+
+    /// Where Coral was installed before it went to `/Applications`; install moves it from there.
+    public static func former(home: URL) -> InstallLayout {
+        final(in: home.appending(path: "Applications"))
     }
 
     public var isFinal: Bool {
@@ -384,20 +391,24 @@ public enum SwapStep: String, Sendable, Equatable {
 public struct AppBundleInstaller: Sendable {
     public let layout: InstallLayout
     public let signer: any AppBundleSigning
+    /// An app elsewhere that this installation takes over from, and whose access it must keep.
+    public let previous: URL?
 
-    public init(layout: InstallLayout, signer: any AppBundleSigning) {
+    public init(layout: InstallLayout, signer: any AppBundleSigning, previous: URL? = nil) {
         self.layout = layout
         self.signer = signer
+        self.previous = previous
     }
 
     public var app: URL { layout.app }
     public var stagingApp: URL { layout.stagingApp }
     public var backupApp: URL { layout.backupApp }
 
-    /// The team of the signed app in use, or of the one an interrupted swap set aside. Nil when
-    /// nothing is installed or it is an ad hoc development copy.
+    /// The team of the signed app in use, of the one an interrupted swap set aside, or of the one
+    /// that is moving here. Nil when nothing is installed or it is an ad hoc development copy.
     public func installedTeam() throws -> String? {
-        guard let installed = [layout.app, backupApp].first(where: fileExists) else { return nil }
+        let known = [layout.app, backupApp] + [previous].compactMap { $0 }
+        guard let installed = known.first(where: fileExists) else { return nil }
         let signature = try signer.signature(of: installed)
         guard !signature.isAdHoc else { return nil }
         guard let team = signature.teamID else {
@@ -414,7 +425,9 @@ public struct AppBundleInstaller: Sendable {
         try recover()
         try buildStaging(sourceExecutable: sourceExecutable)
         do {
-            if fileExists(layout.app) { try checkReplacement() }
+            for old in [layout.app, previous].compactMap({ $0 }) where fileExists(old) {
+                try checkReplacement(of: old)
+            }
         } catch {
             try? FileManager.default.removeItem(at: stagingApp)
             throw error
@@ -457,9 +470,9 @@ public struct AppBundleInstaller: Sendable {
     /// Throws unless the staged bundle keeps what the installed app was granted: the same team,
     /// and each meeting the other's designated requirement, so the old one can also come back.
     /// An ad hoc development copy has nothing to keep.
-    private func checkReplacement() throws {
+    private func checkReplacement(of installed: URL) throws {
         do {
-            let old = try signer.signature(of: app)
+            let old = try signer.signature(of: installed)
             let new = try signer.signature(of: stagingApp)
             if old.isAdHoc { return }
             if new.isAdHoc { throw AppBundleError("the new build would be signed ad hoc") }
@@ -467,13 +480,13 @@ public struct AppBundleInstaller: Sendable {
                 throw AppBundleError("the new build is signed by another team")
             }
             guard try signer.bundle(stagingApp, satisfies: old.requirement),
-                try signer.bundle(app, satisfies: new.requirement)
+                try signer.bundle(installed, satisfies: new.requirement)
             else {
                 throw AppBundleError("the old and the new app do not meet each other's signing requirement")
             }
         } catch let error as AppBundleError {
             throw AppBundleError(
-                "\(app.path(percentEncoded: false)) was not replaced: \(error). To replace it anyway, "
+                "\(installed.path(percentEncoded: false)) was not replaced: \(error). To replace it anyway, "
                     + "back it up, run `coral uninstall`, move it away and install again")
         }
     }

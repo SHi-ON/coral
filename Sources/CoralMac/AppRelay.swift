@@ -65,7 +65,7 @@ public struct AppRelay: Sendable {
 
     /// The app this command runs from, else the installed one.
     public static func installed(home: URL) -> AppRelay {
-        AppRelay(app: InstalledApp.running()?.app ?? InstallLayout.final(home: home).app)
+        AppRelay(app: InstalledApp.running()?.app ?? InstalledApp.defaultLayout(home: home).app)
     }
 
     /// Whether this process is the app Launch Services started, which answers itself. A process

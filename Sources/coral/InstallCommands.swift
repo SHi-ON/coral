@@ -15,7 +15,7 @@ struct InstallCommand: ParsableCommand {
 
     @Option(
         name: .customLong("app"),
-        help: "App bundle path (default: the installed app running this, else ~/Applications/Coral.app).")
+        help: "App bundle path (default: the installed app running this, else /Applications/Coral.app).")
     var app: String?
 
     @Option(
@@ -44,16 +44,18 @@ struct InstallCommand: ParsableCommand {
             layout = InstallLayout(app: layout.app, dataDirectory: layout.dataDirectory, makeLink: false)
         }
         let running = InstalledApp.running()
+        let unsigned = makeInstaller(layout, home: home, identity: .adHoc)
         if let note = try CoralInstaller.checkSource(
-            layout: layout, running: running, homebrew: .find())
+            layout: layout, running: running, homebrew: .find(), moving: unsigned.appToMove)
         {
             print(note)
         }
         // Before the identity is chosen: a refusal there must not leave a broken-off update as it is.
-        for line in try makeInstaller(layout, home: home, identity: .adHoc).finishInterruptedSwap() {
+        for line in try unsigned.finishInterruptedSwap() {
             print(line)
         }
-        let installed = AppBundleInstaller(layout: layout, signer: CodesignSigner(identity: .adHoc))
+        let installed = AppBundleInstaller(
+            layout: layout, signer: CodesignSigner(identity: .adHoc), previous: unsigned.appToMove)
         let identity = try SigningIdentity.choose(
             among: SigningIdentity.developmentCandidates(), requested: signingIdentity,
             installedTeam: installed.installedTeam())
@@ -72,7 +74,7 @@ struct UninstallCommand: ParsableCommand {
 
     @Option(
         name: .customLong("app"),
-        help: "App bundle path (default: the installed app running this, else ~/Applications/Coral.app).")
+        help: "App bundle path (default: the installed app running this, else /Applications/Coral.app).")
     var app: String?
 
     @Option(
