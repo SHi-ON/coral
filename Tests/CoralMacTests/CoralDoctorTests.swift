@@ -134,6 +134,23 @@ import Testing
         result.checks.filter { $0.name == name && $0.problem }
     }
 
+    @Test("C14.50: an installed app of another version is a problem with the command to run")
+    func versionMismatch() async throws {
+        let (scratch, judge) = try await allOkScratch()
+        var sources = sources(scratch: scratch, judge: judge)
+        sources.installedVersion = { "0.0.1" }
+
+        let found = problems(await run(scratch: scratch, sources: sources), named: "version")
+
+        #expect(
+            found.map(\.line) == [
+                "problem: the installed app is 0.0.1 and this command is \(CoralVersion.current)"
+                    + " - fix: run coral install"
+            ])
+        sources.installedVersion = { CoralVersion.current }
+        #expect(problems(await run(scratch: scratch, sources: sources), named: "version").isEmpty)
+    }
+
     private func allOkScratch() async throws -> (Scratch, FakeJudge) {
         let scratch = try Scratch()
         try scratch.writePolicy("")

@@ -140,6 +140,8 @@ public struct DoctorSources: Sendable {
     public var jobStatus: @Sendable () -> ListenerServiceStatus
     public var signing: any SigningChecking
     public var notificationStatus: @Sendable () async -> NotificationStatus
+    /// The installed app's version; nil without an installed app.
+    public var installedVersion: @Sendable () -> String?
     /// Builds the judge for one run from the configured judge program and model.
     public var makeJudge: @Sendable (_ omp: String, _ model: String) -> any Judge
     /// Finds a judge program by the configured name or path; nil when not found.
@@ -154,7 +156,8 @@ public struct DoctorSources: Sendable {
         makeJudge: @escaping @Sendable (_ omp: String, _ model: String) -> any Judge,
         judgePath: @escaping @Sendable (String) -> String? = {
             CoralDoctor.resolveProgram($0, pathEnvironment: ProcessInfo.processInfo.environment["PATH"])
-        }
+        },
+        installedVersion: @escaping @Sendable () -> String? = { nil }
     ) {
         self.lulu = lulu
         self.rules = rules
@@ -163,6 +166,7 @@ public struct DoctorSources: Sendable {
         self.notificationStatus = notificationStatus
         self.makeJudge = makeJudge
         self.judgePath = judgePath
+        self.installedVersion = installedVersion
     }
 
     /// The real seams for the installation in `layout`.
@@ -176,7 +180,8 @@ public struct DoctorSources: Sendable {
             jobStatus: { ListenerService(layout: layout).status },
             signing: SecuritySigningChecker(),
             notificationStatus: notifications,
-            makeJudge: { JudgeGateway(omp: $0, model: $1) })
+            makeJudge: { JudgeGateway(omp: $0, model: $1) },
+            installedVersion: { InstalledApp(bundle: layout.app)?.version })
     }
 }
 
@@ -323,6 +328,9 @@ public enum CoralDoctor {
         }
 
         checks.append(signatureCheck(layout: layout, signing: sources.signing))
+        if let mismatch = InstalledApp.versionMismatch(installed: sources.installedVersion()) {
+            checks.append(DoctorCheck(name: "version", message: mismatch, fix: "run coral install"))
+        }
         checks.append(permissionCheck(paths: paths, now: now))
         checks.append(await notificationCheck(sources: sources))
 

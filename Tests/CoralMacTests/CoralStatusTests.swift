@@ -57,6 +57,26 @@ import Testing
             notificationStatus: { await notifier.status() }, isProcessAlive: alive)
     }
 
+    @Test("C14.50: status says in one line that the installed app is another version")
+    func versionMismatch() async throws {
+        let scratch = try Scratch()
+        var sources = sources(scratch: scratch)
+        sources.installedVersion = { "0.0.1" }
+        let report = await gather(scratch: scratch, sources: sources)
+
+        let line =
+            "version: the installed app is 0.0.1 and this command is \(CoralVersion.current); "
+            + "run coral install"
+        #expect(CoralStatus.text(report, now: Self.now).split(separator: "\n").contains { $0 == line })
+        #expect(try json(report)["installed_version"] as? String == "0.0.1")
+
+        for same in [CoralVersion.current, nil] {
+            sources.installedVersion = { same }
+            let report = await gather(scratch: scratch, sources: sources)
+            #expect(!CoralStatus.text(report, now: Self.now).contains("version:"))
+        }
+    }
+
     private func freshStatus(scratch: Scratch, age: Int = 10, permission: ListenStatus.Permission = .granted)
         throws
     {

@@ -1,3 +1,4 @@
+import CoralCore
 import Foundation
 
 /// An installed Coral bundle and what it says about itself: its sealed job plist names the job
@@ -30,6 +31,13 @@ public struct InstalledApp: Equatable, Sendable {
         } else {
             dataDirectory = nil
         }
+    }
+
+    /// The one line `status` and `doctor` say when the installed app is another version than
+    /// this command, which is what `brew upgrade` leaves until `coral install`.
+    static func versionMismatch(installed: String?, command: String = CoralVersion.current) -> String? {
+        guard let installed, installed != command else { return nil }
+        return "the installed app is \(DisplayText.clean(installed)) and this command is \(command)"
     }
 
     /// The bundle an executable lives in, through the `coral` link too; nil for a plain build.

@@ -473,6 +473,8 @@ Reads the policy, the ledger, the rules, the status file, the stop file, the rec
 - every open alert with host, program, reason and age (details closed, updated on disk, not verified, held by the owner);
 - counts of allow, block and ask entries; last decision time or `never`.
 
+An installed app of another version than the command is one line: `version: the installed app is X and this command is Y; run coral install` (in JSON `installed_version` and `command_version`).
+
 `--json` prints the same facts as one JSON object and is valid in every state, with no other text on standard output.
 
 ### 8.5 Pending list
@@ -513,6 +515,8 @@ Text: `path -> host:port decision=D source=S button=B duration=U on_undecided=X 
 JSON per case: `{label, program, path, host, port, protocol, identity, signer: string|null, bundle_id: string|null, decision: "allow"|"block"|"leave", source, reason, scores: {…}|null, button: "Allow"|"Block"|"none (leave alert)", duration: "Always"|"Expires in N hours"|"none", on_undecided, elapsed_ms}`.
 
 ### 8.10 `doctor`
+
+An installed app of another version than the command is a problem with the fix `run coral install`. Notification authorization is the installed app's (§8.15).
 
 Each check prints `ok: …` or `problem: … - fix: …`; any problem exits 1 with `doctor found N problem(s)`. Checks: LuLu installed, running, verified, and **passive mode off** (with passive mode on LuLu shows no alerts); rules readable and parse; the policy exists and loads; old keys present (mentioned, not a problem); background job registered and approved; app signature and requirement; permission (from the status file) and listener report not stale; notification authorization; judge program found and one live judge call (program `coral doctor`, host `example.com:443`); no enabled permanent LuLu block rule stops the judge program (path, folder `/x` or `/x/*`, bundle, key or file name) from the model's host (`@judge` means `generativelanguage.googleapis.com`; a model containing `://` or a dotted host names it; otherwise skipped with `ok:`). It also warns about allow entries that name a path whose program is signed and that have no `signer`, and about the `any_host` consequences of §11.
 

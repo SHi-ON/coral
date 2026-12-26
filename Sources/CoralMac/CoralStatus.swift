@@ -37,6 +37,8 @@ public struct StatusSources: Sendable {
     public var lulu: any LuLuChecking
     public var rules: any RulesSource
     public var notificationStatus: @Sendable () async -> NotificationStatus
+    /// The installed app's version; nil without an installed app.
+    public var installedVersion: @Sendable () -> String?
     public var isProcessAlive: @Sendable (Int32) -> Bool
 
     public init(
@@ -44,13 +46,15 @@ public struct StatusSources: Sendable {
         lulu: any LuLuChecking,
         rules: any RulesSource,
         notificationStatus: @escaping @Sendable () async -> NotificationStatus,
-        isProcessAlive: @escaping @Sendable (Int32) -> Bool = CoralStatus.systemProcessAlive
+        isProcessAlive: @escaping @Sendable (Int32) -> Bool = CoralStatus.systemProcessAlive,
+        installedVersion: @escaping @Sendable () -> String? = { nil }
     ) {
         self.jobStatus = jobStatus
         self.lulu = lulu
         self.rules = rules
         self.notificationStatus = notificationStatus
         self.isProcessAlive = isProcessAlive
+        self.installedVersion = installedVersion
     }
 
     /// The real seams for the installation in `layout`.
@@ -64,7 +68,8 @@ public struct StatusSources: Sendable {
             jobStatus: job, lulu: SystemLuLuChecker(),
             rules: LuLuRulesFile(
                 path: luluRulesPath ?? LuLuRulesFile.path),
-            notificationStatus: notifications)
+            notificationStatus: notifications,
+            installedVersion: { InstalledApp(bundle: layout.app)?.version })
     }
 }
 
@@ -99,6 +104,7 @@ public struct CoralStatusReport: Equatable, Sendable {
     }
 
     public var switchOn: Bool?
+    public var installedVersion: String?
     public var ledgerMissing = false
     public var ledgerProblem: String?
     public var listenerPID: Int32?
@@ -186,6 +192,7 @@ public enum CoralStatus {
         } catch {
             report.rulesProblem = DisplayText.clean("\(error)")
         }
+        report.installedVersion = sources.installedVersion()
         report.notifications = await sources.notificationStatus()
         return report
     }
@@ -303,6 +310,9 @@ public enum CoralStatus {
             lines.append("switch: off (no ledger yet)")
         } else {
             lines.append("switch: \(report.switchOn == true ? "on" : "off")")
+        }
+        if let mismatch = InstalledApp.versionMismatch(installed: report.installedVersion) {
+            lines.append("version: \(mismatch); run coral install")
         }
         if let stopped = report.stoppedSince {
             lines.append("stopped since \(timeText(stopped)): \(report.stopReason ?? "")")
@@ -454,6 +464,8 @@ public enum CoralStatus {
         var object: [String: Any] = [:]
         object["switch_on"] = report.switchOn.map { $0 as Any } ?? NSNull()
         object["ledger_missing"] = report.ledgerMissing
+        object["command_version"] = CoralVersion.current
+        object["installed_version"] = report.installedVersion as Any? ?? NSNull()
         object["ledger_problem"] = report.ledgerProblem as Any? ?? NSNull()
         object["listener"] =
             [
