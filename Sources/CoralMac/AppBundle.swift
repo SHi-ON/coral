@@ -511,6 +511,7 @@ public struct AppBundleInstaller: Sendable {
             try manager.createDirectory(at: agents, withIntermediateDirectories: true)
             try manager.createDirectory(at: resources, withIntermediateDirectories: true)
             try Data(PackageResources.Licenses_txt).write(to: resources.appending(path: "Licenses.txt"))
+            try AppIcon.write(to: resources.appending(path: AppIcon.fileName))
             let binary = macOS.appending(path: CoralBundle.executableName)
             try manager.copyItem(at: sourceExecutable, to: binary)
             let binaryPath = binary.path(percentEncoded: false)
@@ -561,6 +562,7 @@ public struct AppBundleInstaller: Sendable {
             "CFBundleIdentifier": CoralBundle.identifier,
             "CFBundleExecutable": CoralBundle.executableName,
             "CFBundleName": layout.bundleStem,
+            "CFBundleIconFile": AppIcon.fileName,
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": CoralVersion.current,
             "CFBundleVersion": CoralVersion.current,

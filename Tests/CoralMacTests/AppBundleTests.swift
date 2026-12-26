@@ -1,6 +1,7 @@
 import CoralCore
 import CoralTestSupport
 import Foundation
+import ImageIO
 import Security
 import Testing
 
@@ -114,6 +115,24 @@ private struct Crash: Error {}
         #expect(signer.state.value.verified == [layout.stagingApp.path(), layout.app.path()])
         #expect(!FileManager.default.fileExists(atPath: layout.stagingApp.path()))
         #expect(!FileManager.default.fileExists(atPath: layout.backupApp.path()))
+    }
+
+    @Test("The app has its icon at every size, and Info.plist names it")
+    func icon() throws {
+        let folder = try TemporaryFolder()
+        let layout = InstallLayout.final(home: folder.url)
+        try install(layout, signer: FakeSigner(), content: "the binary", in: folder)
+        let info = try plist(at: layout.app.appending(path: "Contents/Info.plist"))
+        let name = try #require(info["CFBundleIconFile"] as? String)
+        let file = layout.app.appending(path: "Contents/Resources/\(name)")
+        let source = try #require(CGImageSourceCreateWithURL(file as CFURL, nil))
+
+        var widths: Set<Int> = []
+        for index in 0..<CGImageSourceGetCount(source) {
+            let image = try #require(CGImageSourceCreateImageAtIndex(source, index, nil))
+            widths.insert(image.width)
+        }
+        #expect(widths == [16, 32, 64, 128, 256, 512, 1024])
     }
 
     @Test("The app carries a license notice for every pinned package")
