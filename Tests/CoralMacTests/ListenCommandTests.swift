@@ -290,56 +290,29 @@ private final class StubNotifier: Notifier, @unchecked Sendable {
         #expect(windows.state.value.changes.isEmpty)
     }
 
-    @Test("permission prompts once for LuLu and prints the grant, or its absence")
+    @Test("permission in the app prompts once for LuLu and says whether it is granted")
     func permissionGrantedAndNot() throws {
         let clock = FakeClock()
-        let grantedDriver = FakeWindowDriver(clock: clock)
-        let granted = try PermissionCommand.run(
-            driver: grantedDriver, perAppSupported: true, insideAppBundle: true)
-        let grantedText = granted.lines.joined(separator: "\n")
-        #expect(grantedText.contains("permission for LuLu: granted"))
-        #expect(grantedText.contains("may now make requests to LuLu"))
-        #expect(
-            grantedText.contains(
-                "System Settings > Privacy & Security > System & App Protection Override"))
-        #expect(grantedText.contains("At Any Time"))
-        #expect(grantedDriver.state.value.changes == [.requestPermission])
+        let driver = FakeWindowDriver(clock: clock)
+        let granted = try PermissionCommand.run(driver: driver, perAppSupported: true)
+        #expect(granted.lines == ["permission for LuLu: granted - Coral may now make requests to LuLu"])
+        #expect(driver.state.value.changes == [.requestPermission])
 
-        let refusedDriver = FakeWindowDriver(clock: clock)
-        refusedDriver.state.update { $0.permitted = false }
-        let refused = try PermissionCommand.run(
-            driver: refusedDriver, perAppSupported: true, insideAppBundle: true)
-        #expect(refused.lines.joined(separator: "\n").contains("may not make requests to LuLu"))
+        let refused = FakeWindowDriver(clock: clock)
+        refused.state.update { $0.permitted = false }
+        #expect(
+            try PermissionCommand.run(driver: refused, perAppSupported: true).lines
+                == ["permission for LuLu: not granted - Coral may not make requests to LuLu"])
     }
 
     @Test("C14.25: permission below macOS 27.3 refuses with the spec text and prompts for nothing")
     func permissionUnsupported() {
         let driver = FakeWindowDriver(clock: FakeClock())
-        do {
-            _ = try PermissionCommand.run(
-                driver: driver, perAppSupported: false, insideAppBundle: true)
-            Issue.record("expected a refusal")
-        } catch let error as CommandError {
-            #expect(error.description == PermissionCommand.unsupportedText)
-            #expect(
-                error.description.contains(
-                    "has no LuLu-only access option; Coral refuses to act "
-                        + "rather than ask for broad access"))
-        } catch {
-            Issue.record("unexpected error: \(error)")
+        let error = #expect(throws: CommandError.self) {
+            try PermissionCommand.run(driver: driver, perAppSupported: false)
         }
+        #expect(error?.description == PermissionCommand.unsupportedText)
         #expect(driver.state.value.changes.isEmpty)
-    }
-
-    @Test("permission outside Coral.app says the answer applies here only and names the status file")
-    func permissionOutsideApp() throws {
-        let driver = FakeWindowDriver(clock: FakeClock())
-        let output = try PermissionCommand.run(
-            driver: driver, perAppSupported: true, insideAppBundle: false)
-        let text = output.lines.joined(separator: "\n")
-        #expect(text.contains("not running from Coral.app"))
-        #expect(text.contains("status file"))
-        #expect(text.contains("open -n ~/Applications/Coral.app --args permission"))
     }
 
     @Test("C14.4: notify status reports the state and never prompts")

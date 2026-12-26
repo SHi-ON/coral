@@ -74,18 +74,28 @@ struct ListenCheck: AsyncParsableCommand {
 }
 
 /// `coral permission`: the only command that may prompt, for access to LuLu only.
-struct Permission: ParsableCommand {
+struct Permission: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "permission",
         abstract: "Ask for access to LuLu only, the smallest grant macOS offers.")
 
-    func run() throws {
-        _ = try CoralCommandSupport.homeURL()
+    @Option(name: .customLong("reply-to"), help: .hidden)
+    var replyTo: String?
+
+    func run() async throws {
+        let home = try CoralCommandSupport.homeURL()
+        let supported = CoralMac.PermissionCommand.perAppAccessSupported
+        guard AppRelay.runsHere(replyTo: replyTo) else {
+            try CoralCommandSupport.emit(
+                try await CoralMac.PermissionCommand.fromTerminal(
+                    relay: .installed(home: home), home: home, perAppSupported: supported))
+            return
+        }
         try CoralCommandSupport.emit(
-            CoralMac.PermissionCommand.run(
-                driver: LuLuWindows(clock: SystemMonotonicClock()),
-                perAppSupported: CoralMac.PermissionCommand.perAppAccessSupported,
-                insideAppBundle: CoralMac.PermissionCommand.insideAppBundle))
+            try await AppRelay.answer(replyTo: replyTo) {
+                try CoralMac.PermissionCommand.run(
+                    driver: LuLuWindows(clock: SystemMonotonicClock()), perAppSupported: supported)
+            })
     }
 }
 
@@ -97,15 +107,16 @@ struct Notify: AsyncParsableCommand {
         subcommands: [NotifyOn.self, NotifyStatus.self])
 }
 
-/// `coral notify on`: ask for authorization. Only works from inside Coral.app.
+/// `coral notify on`: the app asks for authorization.
 struct NotifyOn: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "on", abstract: "Ask for notification authorization.")
 
+    @Option(name: .customLong("reply-to"), help: .hidden)
+    var replyTo: String?
+
     func run() async throws {
-        _ = try CoralCommandSupport.homeURL()
-        let notifier = await MainActor.run { SystemNotifier() }
-        try CoralCommandSupport.emit(try await CoralMac.NotifyCommand.on(notifier: notifier))
+        try await notify(asking: true, replyTo: replyTo)
     }
 }
 
@@ -114,9 +125,26 @@ struct NotifyStatus: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "status", abstract: "Show the notification authorization state.")
 
+    @Option(name: .customLong("reply-to"), help: .hidden)
+    var replyTo: String?
+
     func run() async throws {
-        _ = try CoralCommandSupport.homeURL()
-        let notifier = await MainActor.run { SystemNotifier() }
-        try CoralCommandSupport.emit(await CoralMac.NotifyCommand.status(notifier: notifier))
+        try await notify(asking: false, replyTo: replyTo)
     }
+}
+
+private func notify(asking: Bool, replyTo: String?) async throws {
+    let home = try CoralCommandSupport.homeURL()
+    guard AppRelay.runsHere(replyTo: replyTo) else {
+        try CoralCommandSupport.emit(
+            try await CoralMac.NotifyCommand.fromTerminal(relay: .installed(home: home), asking: asking))
+        return
+    }
+    let notifier = await MainActor.run { SystemNotifier() }
+    try CoralCommandSupport.emit(
+        try await AppRelay.answer(replyTo: replyTo) {
+            asking
+                ? try await CoralMac.NotifyCommand.on(notifier: notifier)
+                : await CoralMac.NotifyCommand.status(notifier: notifier)
+        })
 }

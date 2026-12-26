@@ -167,8 +167,9 @@ public struct DoctorSources: Sendable {
 
     /// The real seams for the installation in `layout`.
     public static func live(layout: InstallLayout) -> DoctorSources {
+        let relay = AppRelay(app: layout.app)
         let notifications: @Sendable () async -> NotificationStatus = {
-            @MainActor in await SystemNotifier().status()
+            await NotifyCommand.appStatus(relay: relay)
         }
         return DoctorSources(
             lulu: SystemLuLuChecker(), rules: LuLuRulesFile(),
@@ -447,15 +448,15 @@ public enum CoralDoctor {
         case .denied:
             return DoctorCheck(
                 name: name, message: "notifications are denied",
-                fix: "run coral notify on inside Coral.app and allow notifications")
+                fix: "run coral notify on and allow notifications")
         case .notDetermined:
             return DoctorCheck(
                 name: name, message: "notifications are not determined",
-                fix: "run coral notify on inside Coral.app and allow notifications")
+                fix: "run coral notify on and allow notifications")
         case .unavailable:
             return DoctorCheck(
-                name: name, message: "notifications are not available outside Coral.app",
-                fix: "run coral doctor from the installed Coral.app (coral install)")
+                name: name, message: "the installed app did not say whether notifications are allowed",
+                fix: "run coral install")
         }
     }
 

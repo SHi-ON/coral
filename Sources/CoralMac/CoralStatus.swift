@@ -56,8 +56,9 @@ public struct StatusSources: Sendable {
     /// The real seams for the installation in `layout`.
     public static func live(layout: InstallLayout, luluRulesPath: String? = nil) -> StatusSources {
         let job: @Sendable () -> ListenerServiceStatus = { ListenerService(layout: layout).status }
+        let relay = AppRelay(app: layout.app)
         let notifications: @Sendable () async -> NotificationStatus = {
-            @MainActor in await SystemNotifier().status()
+            await NotifyCommand.appStatus(relay: relay)
         }
         return StatusSources(
             jobStatus: job, lulu: SystemLuLuChecker(),
@@ -432,9 +433,9 @@ public enum CoralStatus {
     static func notificationWord(_ status: NotificationStatus) -> String {
         switch status {
         case .authorized: "authorized"
-        case .denied: "denied - run coral notify on inside Coral.app"
-        case .notDetermined: "not determined - run coral notify on inside Coral.app"
-        case .unavailable: "not available outside Coral.app"
+        case .denied: "denied - run coral notify on"
+        case .notDetermined: "not determined - run coral notify on"
+        case .unavailable: "unknown (the installed app did not answer)"
         }
     }
 

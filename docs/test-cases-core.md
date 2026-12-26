@@ -305,7 +305,7 @@ Also run the fixtures in `Tests/Fixtures/`; they are the combined cases.
 | C14.1 | message with `"`, newlines, shell text | quotes to `'`, controls to space; nothing executed |
 | C14.2 | direction and zero-width characters | removed |
 | C14.3 | long body or title | 240 or 60 characters with `…` |
-| C14.4 | outside the app, or not authorized | no delivery, no prompt; `notify on` outside the app errors |
+| C14.4 | outside the app, or not authorized | no delivery, no prompt; outside the app the notifier refuses to ask, so `notify` asks the app (C14.48) |
 | C14.5 | program name or path with ANSI escapes, U+202E, U+200B, U+2066, U+FEFF | stripped from all output |
 | C14.6 | command needing the policy, `judge` included, none there | exit 1, names `coral install` |
 | C14.7 | `listen on`, `listen off` | prints the state; only the database switch changes; `on` removes the stop file |
@@ -349,3 +349,5 @@ Also run the fixtures in `Tests/Fixtures/`; they are the combined cases.
 | C14.45 | install from a keg with a foreign file at `~/.local/bin/coral` | it stays, with a note |
 | C14.46 | Homebrew copy under a custom prefix, on `PATH` or by `HOMEBREW_PREFIX`; a binary outside a keg | found, run by its `opt` link, version without the keg revision; not one |
 | C14.47 | `install` run by the installed app, with and without a Homebrew copy | refused, names the copy's command; goes on and says so |
+| C14.48 | `permission`, `notify` from a terminal (fake launcher): answer, failure reported by the app, silence, no installed app | the app is started with the same arguments and its answer printed; exit 1; exit 1 at the time limit; says `coral install`, nothing started; no reply folder left |
+| C14.49 | `permission` from a terminal, granted and not | only the answer; the settings page opened and what to click |

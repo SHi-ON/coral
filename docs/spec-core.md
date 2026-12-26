@@ -448,12 +448,13 @@ Commands: `listen [on|off|check]`, `permission`, `notify on|status`, `status [--
 - `listen off`: clears the switch, prints `listen acting: off, log-only`. It cannot complete between the last look and a press (`spec-live.md` §6). Neither command edits the policy.
 - Both `listen on` and `listen off` still set the switch when the journal is damaged or holds an unresolved intent, and print one warning line naming the journal file and saying Coral stays stopped until it is settled. Neither command changes the journal file.
 - `listen check`: read only; never prompts, presses or opens details. For each LuLu window it prints whether LuLu verified, the parsed fields or `details closed` or why it is unreadable, the program check with its stage, and what Coral would do. Ends with `check changed nothing in the window`. Exit 0.
-- `permission`: the only command that may prompt. It asks for access to LuLu only. On a macOS without per-app access it refuses (`this macOS version has no LuLu-only access option; Coral refuses to act rather than ask for broad access`). It prints where to grant it: System Settings > Privacy & Security > System & App Protection Override.
+- `permission`: the only command that may prompt. It asks for access to LuLu only. On a macOS without per-app access it refuses (`this macOS version has no LuLu-only access option; Coral refuses to act rather than ask for broad access`). From a terminal, the app's own binary included, it starts the installed app (§8.15), which asks and answers; unless the grant is there it then opens System Settings at Privacy & Security > System & App Protection Override and says to set Coral's access to LuLu to At Any Time and, if Coral is not listed, to add the app with +. Exit 0 whether or not it is granted.
 
 ### 8.2 `notify`
 
 - `status`: `notifications: not determined | denied | authorized | provisional | unknown | not available outside Coral.app`.
-- `on`: asks (alert, sound, badge; waits up to 120 s). Outside the app: `notifications can only be allowed from inside Coral.app`.
+- `on`: the app asks (alert, sound, badge; waits up to 120 s).
+- Both work from any copy: they start the installed app (§8.15) and print its answer.
 
 ### 8.3 Review command
 
@@ -584,6 +585,10 @@ The guide for owners is `docs/policy.md`. None of these presses, records or touc
 - `init`: writes the starter if there is no policy (mode 0600, a new folder 0700), never overwrites. The starter is compiled in, is what `install` writes, and equals `policy/example.toml`. A link to a missing file is an error.
 - `check`: loads `FILE`, or the policy, without using it. A load error names the entry and its number. It prints what happens when undecided, the statement, the judge, the programs allowed and blocked, the hosts allowed and blocked for every program, and warnings (`allow_all`, a path that never matches, an allow by path without signer, `any_host`). A file that others can read or write is warned about and still loads.
 - `use`: loads `FILE` first; a file that does not load changes nothing. If the policy is a symbolic link, it refuses. Else the present policy, loading or not, is copied to the first free `policy.toml.backup-N` (mode 0600), and a copy of `FILE` takes its place in one rename (mode 0600). The same bytes on a private file change nothing. The listener and a press read it as any other change (§1.7).
+
+### 8.15 Asking the installed app
+
+A process started from a terminal acts with the terminal's permissions, so `permission` and `notify` start the installed app through Launch Services (`open -n`) with the same arguments and a hidden `--reply-to <file>`; `status` and `doctor` ask for notification authorization the same way (`notify status`). The file is in a new folder of mode 0700 in the user's temporary folder, written by the app in one rename and removed afterwards. No answer within 30 s (`permission`), 20 s (`notify status`) or 150 s (`notify on`) is an error, as is a failure the app reports; without an installed app the error says to run `coral install`. A process that Launch Services started answers itself.
 
 ## 9. Files and version
 

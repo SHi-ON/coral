@@ -8,37 +8,51 @@ public enum PermissionCommand {
         "this macOS version has no LuLu-only access option; Coral refuses to act "
         + "rather than ask for broad access"
 
+    /// The pane macOS 27 titles System & App Protection Override.
+    static let settings = URL(
+        string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+            + "?Privacy_Accessibility")!
+
     public static var perAppAccessSupported: Bool {
         if #available(macOS 27.3, *) { return true }
         return false
     }
 
-    public static var insideAppBundle: Bool {
-        SystemNotificationCenter.insideAppBundle()
+    static func line(granted: Bool) -> String {
+        granted
+            ? "permission for LuLu: granted - Coral may now make requests to LuLu"
+            : "permission for LuLu: not granted - Coral may not make requests to LuLu"
     }
 
-    /// `insideAppBundle` false means this process is not Coral.app: the prompt and the answer then
-    /// apply to this process only, while the listener's own answer comes from its status file.
-    public static func run(
-        driver: any WindowDriver, perAppSupported: Bool, insideAppBundle: Bool
-    ) throws -> CommandOutput {
+    /// Inside the app: ask, and say what holds now.
+    public static func run(driver: any WindowDriver, perAppSupported: Bool) throws -> CommandOutput {
         guard perAppSupported else { throw CommandError(unsupportedText) }
         driver.requestPermission()
-        let granted = driver.isPermitted()
-        var lines = [
-            granted
-                ? "permission for LuLu: granted - Coral may now make requests to LuLu"
-                : "permission for LuLu: not granted - Coral may not make requests to LuLu",
-            "To grant it, open System Settings > Privacy & Security > System & App Protection "
-                + "Override and set Coral's access to LuLu to At Any Time.",
-        ]
-        if !insideAppBundle {
-            lines.append(
-                "This coral is not running from Coral.app, so this answer applies to this "
-                    + "process only; the listener's own answer comes from its status file. "
-                    + "Ask through the app instead: "
-                    + "open -n ~/Applications/Coral.app --args permission")
+        return CommandOutput(lines: [line(granted: driver.isPermitted())])
+    }
+
+    /// From a terminal: let the app ask, and unless it is granted open the settings page and
+    /// say what to click there.
+    public static func fromTerminal(
+        relay: AppRelay, home: URL, perAppSupported: Bool
+    ) async throws -> CommandOutput {
+        guard perAppSupported else { throw CommandError(unsupportedText) }
+        var lines = try await relay.ask(["permission"], timeout: .seconds(30))
+        guard lines != [line(granted: true)] else { return CommandOutput(lines: lines) }
+        let place = "Privacy & Security > System & App Protection Override."
+        do {
+            try relay.launcher.open(settings)
+            lines.append("System Settings: \(place)")
+        } catch {
+            lines.append("Open System Settings > \(place)")
         }
+        var app = relay.app.path(percentEncoded: false)
+        let homePath = home.path(percentEncoded: false)
+        let prefix = homePath.hasSuffix("/") ? homePath : homePath + "/"
+        if app.hasPrefix(prefix) { app = "~/" + app.dropFirst(prefix.count) }
+        if app.hasSuffix("/") { app.removeLast() }
+        lines.append("Set Coral's access to LuLu to At Any Time.")
+        lines.append("If Coral is not listed, add \(app) with +.")
         return CommandOutput(lines: lines)
     }
 }
