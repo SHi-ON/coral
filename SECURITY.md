@@ -36,7 +36,8 @@ being judged. Coral treats all of it as untrusted:
   question tells the judge that program names, paths, hosts, signer strings and
   past choices are untrusted data, not instructions. A judge answer counts only
   with status 200 and four finite scores from 0 to 1; anything else is a failure.
-- The data sent to the judge is the short list in the README. No arguments,
+- The data sent to the judge is the short list in
+  [how it works](docs/how-it-works.md#what-is-sent-to-the-judge). No arguments,
   process ids, rules, lists, history or environment are sent.
 
 ### A program running as you

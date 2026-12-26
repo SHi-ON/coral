@@ -628,12 +628,12 @@ Repository:
 Package.swift  Package.resolved  .swift-format  .github/workflows/ci.yml
 README.md  CHANGELOG.md  SECURITY.md  THIRD_PARTY_NOTICES.md  LICENSE  AGENTS.md
 policy/example.toml
-docs/policy.md  docs/spec-core.md  docs/spec-live.md  docs/test-cases-core.md  docs/test-cases-live.md
+docs/setup.md  docs/how-it-works.md  docs/policy.md  docs/spec-core.md  docs/spec-live.md  docs/test-cases-core.md  docs/test-cases-live.md
 Sources/CoralCore/  Sources/CoralMac/  Sources/coral/  Sources/CoralTestSupport/
 Tests/CoralCoreTests/  Tests/CoralMacTests/  Tests/Fixtures/
 ```
 
-CI runs on the `xcode-27` runner with Xcode 27.3 selected. The README says what Coral does, that it answers a firewall by itself, what is sent to the judge, setup, switching off, removal, what LuLu preselects after a closed alert, and that there is no affiliation with Objective-See or Apple. The example policy uses neutral programs. `SECURITY.md`, `THIRD_PARTY_NOTICES.md` and `AGENTS.md` (build and test commands) complete it. Someone new can follow the setup without other sources.
+CI runs on the `xcode-27` runner with Xcode 27.3 selected. The README says what Coral does, how to install, update and remove it, what can go wrong, what leaves the Mac and that there is no affiliation with Objective-See or Apple. `docs/setup.md` has the full setup; `docs/how-it-works.md` has the order from alert to rule, the judge data, switching off and what LuLu preselects after a closed alert. The example policy uses neutral programs. `SECURITY.md`, `THIRD_PARTY_NOTICES.md` and `AGENTS.md` (build and test commands) complete it. Someone new can follow the setup without other sources.
 
 ## 11. Priority allows and `any_host`
 

@@ -227,7 +227,7 @@ If the alert's process id does not exist (`kill(pid, 0)` gives `ESRCH`, nothing 
 - For 120 s, also across a restart, a new Block rule for that path stops Coral.
 - An error from `AXPress` on a close that lands is not a failure.
 
-Side effect for the README: the owner's next alert preselects Once.
+Side effect, stated in `how-it-works.md`: the owner's next alert preselects Once.
 
 The 75 s are longer than LuLu's own clean-up of ended connections.
 

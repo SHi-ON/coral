@@ -304,7 +304,8 @@ real alert may be decided differently.
 
 A trial also leaves out your recorded `coral allow` and `coral block` decisions, names looked
 up for bare addresses, and the checks of the running process. Without a matching entry it asks
-the judge, and so sends what the README lists.
+the judge, and so sends what
+[how it works](how-it-works.md#what-is-sent-to-the-judge) lists.
 
 ## Keep it private, and take it to another Mac
 

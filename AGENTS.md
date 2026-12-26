@@ -52,7 +52,7 @@ permissions, the background job or real alerts. Those need the live cases in
 | `Tests/Fixtures/` | Invented fixtures: policy files, LuLu rules, gateway |
 | `Tools/Release.swift` | Version audit, source archive and release checks |
 | `SKILL.md` | How an agent operates an installed Coral |
-| `docs/` | `policy.md` (the owner's guide; its `toml` examples are tested), `spec-core.md`, `spec-live.md`, `test-cases-core.md`, `test-cases-live.md` |
+| `docs/` | `setup.md`, `how-it-works.md`, `policy.md` (the owner's guide; its `toml` examples are tested), `spec-core.md`, `spec-live.md`, `test-cases-core.md`, `test-cases-live.md` |
 | `policy/example.toml` | Commented starter policy with neutral, made-up programs; the same text as `StarterPolicy.swift` |
 | `Package.swift`, `Package.resolved`, `.swift-format`, `.github/workflows/` | Package, pins, format, CI and release |
 
