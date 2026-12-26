@@ -526,7 +526,13 @@ Each check prints `ok: …` or `problem: … - fix: …`; any problem exits 1 wi
 
 First, finish an interrupted update: recover the swap (`spec-live.md` §11) and register the job of the app that is there again: `an earlier update had been interrupted; recovered the app`, then the job line. This happens before the signing identity is chosen, so a refusal below does not leave that app without its job.
 
-**Prior installation:** the app at the target path, else the backup of an interrupted swap. An app that is not there is none. An app that is there must pass a strict signature check and carry the identifier `com.shi-on.coral`, else `install` stops. It is *signed* when its signature is not ad hoc; its **team** is the organizational unit of its leaf certificate, and a signed app that names no team stops `install`. A certificate that has expired since it signed the app does not make the app invalid.
+**Target:** `--app`, else the app that runs `install`, else `/Applications/Coral.app`. An app running from `~/Applications/Coral.app` without a data folder of its own is not kept there.
+
+**Writable folder:** the folder of the target, or the nearest one above it that exists, must be writable for the user, else `install` stops before changing anything and names `--app`. Coral never asks for more rights and never chooses another folder itself.
+
+**Move:** when the target is a final installation (`Coral.app`, no data folder) elsewhere than `~/Applications/Coral.app`, and a Coral without a data folder is there, that app is moved. It counts as a prior installation for the signing identity and the replacement check. Order: build and check the new bundle; unregister the old job; put the new bundle in place and verify it; register its job; remove the old app and its Launch Services record; remove or repoint a `~/.local/bin/coral` link to it. If the swap or the registration fails, a new bundle that was not there before is removed and the old job is registered again. A run broken off between steps is finished by the next `install`. The policy, ledger, journal, stop file and switch are not touched.
+
+**Prior installation:** the app at the target path, else the backup of an interrupted swap, else the app that is moving. An app that is not there is none. An app that is there must pass a strict signature check and carry the identifier `com.shi-on.coral`, else `install` stops. It is *signed* when its signature is not ad hoc; its **team** is the organizational unit of its leaf certificate, and a signed app that names no team stops `install`. A certificate that has expired since it signed the app does not make the app invalid.
 
 **Signing identity:** the candidates are the identities that `security find-identity -v -p codesigning` lists (valid only) and whose certificate name starts with `Apple Development:`. The team of each is the certificate's organizational unit, never the text in parentheses of its name; a candidate whose certificate or team cannot be read stops `install`. In this order:
 
@@ -550,7 +556,7 @@ Of several certificates of one team the one that expires last is used, then the 
 
 A refusal, or a signature that cannot be read, removes the new bundle and leaves the old app, its job and its link as they were. An app that fails this check, an older differently signed one included, is never deleted by `install`: replacing it is the owner's move, after a backup.
 
-**Homebrew:** a binary in a keg (`<prefix>/Cellar/coral/<version>/bin/coral`, followed through every link, under any prefix) is a Homebrew copy. Installing from one makes no link, so `coral` on PATH is Homebrew's, and removes `~/.local/bin/coral` only if it is Coral's own link into the app being installed; anything else there stays, with a note. `--no-link` leaves it alone.
+**Homebrew:** a binary in a keg (`<prefix>/Cellar/coral/<version>/bin/coral`, followed through every link, under any prefix) is a Homebrew copy. Installing from one makes no link, so `coral` on PATH is Homebrew's, and removes `~/.local/bin/coral` only if it is Coral's own link into the app being installed or into `~/Applications/Coral.app`; anything else there stays, with a note. `--no-link` leaves it alone.
 
 **From the installed app:** when the program running `install` is the app being replaced, it would only copy the installed version again. With a Homebrew copy (on `PATH`, under `HOMEBREW_PREFIX` or under `/opt/homebrew`) `install` stops before changing anything and names the command to run; without one it goes on and says so.
 
@@ -602,7 +608,7 @@ A process started from a terminal acts with the terminal's permissions, so `perm
 | `~/Library/Application Support/Coral/` | `coral.db`, `listen-log.jsonl`, `listen-status.json`, `listen-stopped.json`, `press-journal.json`, `listen.lock` |
 | `com.shi-on.coral.press.lock` in the user's temporary folder | One press at a time per user |
 | `~/Library/Logs/Coral/listen.log` | Diagnostics, 5 MB, one old file kept |
-| `~/Applications/Coral.app`, `~/.local/bin/coral` | App, link to its binary |
+| `/Applications/Coral.app`, `~/.local/bin/coral` | App, link to its binary |
 | `/Library/Objective-See/LuLu/rules.plist` | Read only |
 
 `Sources/CoralCore/Version.swift` is the only source of the version; `--version` and the app's `Info.plist` come from it. It starts at 0.2.0, every commit raises PATCH, the release is 0.3.0. A version says nothing about signing: an update to any version passes the replacement check of §8.11.

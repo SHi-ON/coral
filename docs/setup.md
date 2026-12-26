@@ -39,10 +39,15 @@ The full name `aureuma/coral/coral` tells Homebrew to trust this one formula fro
 source. It does not install, authorize or start the app that answers alerts.
 
 `coral install`, run as the logged-in user, writes the starter policy if you have none (it never
-overwrites a policy), puts `~/Applications/Coral.app` together, signs it with your certificate and
+overwrites a policy), puts `/Applications/Coral.app` together, signs it with your certificate and
 registers the background listener (`com.shi-on.coral.listener`). If macOS asks you to approve the
 background job, approve it in System Settings > General > Login Items. A new installation is
 switched off and has no permission. The install ends by naming the next commands.
+
+`/Applications` must be writable for your user, as it is for an administrator. If it is not,
+`coral install` stops without changing anything. It never uses `sudo`. Install from an
+administrator account, or choose a folder you own with `coral install --app <path>/Coral.app`, and
+give the same `--app` on later installs run from Homebrew.
 
 ## The judge
 
@@ -91,7 +96,7 @@ This starts the installed app, so that macOS asks for Coral and not for your ter
 permission is already granted, it also opens System Settings > Privacy & Security > System & App
 Protection Override. There:
 
-1. Turn on Coral. If it is not listed, click + and choose `~/Applications/Coral.app`.
+1. Turn on Coral. If it is not listed, click + and choose `/Applications/Coral.app`.
 2. Click Choose Apps and select only LuLu.
 3. Choose At Any Time, then Done.
 
@@ -153,7 +158,7 @@ private folder:
 ```sh
 data="$HOME/Library/Application Support/Coral"
 backup="$(mktemp -d "$HOME/coral-backup.XXXXXX")"
-ditto "$HOME/Applications/Coral.app" "$backup/Coral.app"
+ditto /Applications/Coral.app "$backup/Coral.app"
 ditto "$HOME/.config/coral" "$backup/config"
 ditto "$data" "$backup/data"
 ditto "$HOME/Library/Logs/Coral" "$backup/logs"
@@ -167,7 +172,7 @@ not the copy inside `data`, and never put old records back over newer decisions.
 Update as above, then check before you switch on again:
 
 ```sh
-codesign --verify --strict --deep "$HOME/Applications/Coral.app"
+codesign --verify --strict --deep /Applications/Coral.app
 coral status
 coral policy check
 coral doctor
@@ -177,6 +182,31 @@ The versions must match, the listener must be running and the policy must load. 
 reports the permission as missing, [grant it again](#permission-for-lulu-only). Switch Coral on
 again only if it was on before and everything checks out. If it had stopped itself, find out why
 first; never clear a stop just to finish an update.
+
+## Moving from `~/Applications`
+
+Earlier versions put the app in `~/Applications`. The next `coral install` moves it:
+
+```sh
+"$(brew --prefix)/bin/coral" install
+hash -r
+coral status
+coral doctor
+```
+
+Name Homebrew's command in full the first time: a `~/.local/bin/coral` link left by an earlier
+install may come first on `PATH` and run the old app. The install removes that link.
+
+The new app is built and compared with the old one's signature first. A different signing team is
+refused. Then the background job is unregistered, the new app is put in place and its job
+registered, and only then is the old app removed. If a step before that fails, the old app stays in
+use; run `coral install` again. Your policy, records, switch and saved stop do not move and do not
+change.
+
+The access to LuLu is tied to the app's signature, which stays the same. If `coral doctor` reports
+it missing all the same, remove the old Coral entry under System & App Protection Override and
+[grant it again](#permission-for-lulu-only). Check Login Items too if macOS asks about the
+background job.
 
 ## Removal
 
@@ -191,11 +221,11 @@ brew uninstall coral
 Check that `switch_on` and `journal.intent` are both `false` before you uninstall. The
 `launchctl` command should say that it could not find the service. Remove any Coral entry left in
 System Settings > General > Login Items. `brew untap aureuma/coral` removes the tap. If you
-removed the Homebrew package first, run `~/Applications/Coral.app/Contents/MacOS/coral uninstall`.
+removed the Homebrew package first, run `/Applications/Coral.app/Contents/MacOS/coral uninstall`.
 
 `coral uninstall` removes the background job and a `~/.local/bin/coral` link to Coral. It leaves
 other files alone and keeps the app, the policy and the records. Delete
-`~/Applications/Coral.app` and remove Coral under System & App Protection Override. Delete
+`/Applications/Coral.app` and remove Coral under System & App Protection Override. Delete
 `~/.config/coral`, `~/Library/Application Support/Coral` and `~/Library/Logs/Coral` only if you no
 longer want your policy and history. If an install moved an older program aside, you can rename
 `~/.local/bin/coral.older` back to `coral`.

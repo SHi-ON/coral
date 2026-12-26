@@ -88,5 +88,5 @@ Everything else Coral writes stays on your Mac.
 | `~/Library/Application Support/Coral/` | `coral.db` (ledger and switch), `listen-log.jsonl`, `listen-status.json`, `listen-stopped.json`, `press-journal.json`, `listen.lock` |
 | `com.shi-on.coral.press.lock` in your temporary folder | Lets one press run at a time for you, across installations |
 | `~/Library/Logs/Coral/listen.log` | Diagnostics, 5 MB, one old file kept |
-| `~/Applications/Coral.app` | The app |
+| `/Applications/Coral.app` | The app |
 | `/Library/Objective-See/LuLu/rules.plist` | LuLu's rules. Read only |

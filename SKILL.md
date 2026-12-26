@@ -12,10 +12,11 @@ explicit approval.
 ## Before you start
 
 ```sh
-codesign --verify --strict --deep ~/Applications/Coral.app && coral --version && coral status
+codesign --verify --strict --deep /Applications/Coral.app && coral --version && coral status
 ```
 
-If the signature check fails, or there is no app, stop and tell the owner. If `status` says that
+If the signature check fails, or there is no app, stop and tell the owner. An app that is still
+in `~/Applications` is from an earlier version; `coral install` moves it, and needs their approval. If `status` says that
 the app and the command differ in version, tell the owner; the fix is `coral install`, which needs
 their approval.
 

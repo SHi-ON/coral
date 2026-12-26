@@ -352,3 +352,7 @@ Also run the fixtures in `Tests/Fixtures/`; they are the combined cases.
 | C14.48 | `permission`, `notify` from a terminal (fake launcher): answer, failure reported by the app, silence, no installed app | the app is started with the same arguments and its answer printed; exit 1; exit 1 at the time limit; says `coral install`, nothing started; no reply folder left |
 | C14.49 | `permission` from a terminal, granted and not | one line, naming `coral listen on` while the switch is off; the settings page opened and the three clicks |
 | C14.50 | `status`, `doctor` with an installed app of another version; the same; none | one line naming `coral install`; nothing |
+| C14.51 | install over a Coral in `~/Applications`, switched on | new app in `/Applications`, old one gone, one job, same policy and switch, no old link |
+| C14.52 | the same, but the folder is not writable | stops before any change, names `--app` |
+| C14.53 | a move refused for another team, a registration that fails, or a run broken off at any swap step | the old app stays or the next install finishes the move |
+| C14.54 | the installed bundle | `Coral.icns` at every size, named by `CFBundleIconFile` |
