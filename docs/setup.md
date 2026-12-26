@@ -91,9 +91,9 @@ This starts the installed app, so that macOS asks for Coral and not for your ter
 permission is already granted, it also opens System Settings > Privacy & Security > System & App
 Protection Override. There:
 
-1. Select Coral. If it is not listed, add `~/Applications/Coral.app` with +.
-2. Choose LuLu as the app it may make requests to.
-3. Set it to At Any Time.
+1. Turn on Coral. If it is not listed, click + and choose `~/Applications/Coral.app`.
+2. Click Choose Apps and select only LuLu.
+3. Choose At Any Time, then Done.
 
 Coral never asks for access to all apps. Without this permission it does not press buttons.
 
