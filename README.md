@@ -13,8 +13,9 @@ coral listen on
 
 The Homebrew command works from the first release on; until then, [build from source](docs/setup.md#build-from-source). <!-- remove-at-first-release -->
 
-`coral install` builds and signs the app on your Mac. `coral permission` opens System Settings and
-says what to click. Coral is off until you run `coral listen on`.
+Homebrew builds the command, and `coral install` puts the app together and signs it with your
+certificate. `coral permission` opens System Settings and says what to click. Coral is off, and you
+stay in charge of LuLu's alerts, until you run `coral listen on`.
 
 ## What you need first
 
