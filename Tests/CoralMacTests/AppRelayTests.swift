@@ -123,24 +123,30 @@ private final class FakeLauncher: AppLaunching, Sendable {
 
         #expect(
             output.lines == [
-                "permission for LuLu: not granted - Coral may not make requests to LuLu",
-                "System Settings: Privacy & Security > System & App Protection Override.",
-                "Set Coral's access to LuLu to At Any Time.",
-                "If Coral is not listed, add ~/Applications/Coral.app with +.",
+                "LuLu access: not granted yet.",
+                "In System Settings > Privacy & Security > System & App Protection Override:",
+                "  1. Turn on Coral. If it is not listed, click + and choose ~/Applications/Coral.app.",
+                "  2. Click Choose Apps and select only LuLu.",
+                "  3. Choose At Any Time, then Done.",
             ])
         #expect(launcher.state.value.started == [["permission"]])
         #expect(launcher.state.value.opened == [PermissionCommand.settings])
     }
 
-    @Test("C14.49: a granted permission opens nothing")
+    @Test("C14.49: a granted permission is one line, with listen on only while the switch is off")
     func permissionGranted() async throws {
         let folder = try TemporaryFolder()
         let launcher = FakeLauncher(lines: [PermissionCommand.line(granted: true)])
+        let relay = try relay(folder, launcher)
+        func printed() async throws -> [String] {
+            try await PermissionCommand.fromTerminal(
+                relay: relay, home: folder.url, perAppSupported: true
+            ).lines
+        }
 
-        let output = try await PermissionCommand.fromTerminal(
-            relay: try relay(folder, launcher), home: folder.url, perAppSupported: true)
-
-        #expect(output.lines == [PermissionCommand.line(granted: true)])
+        #expect(try await printed() == ["LuLu access: granted. Next: coral listen on"])
+        try Ledger(CoralPaths(home: folder.url).database).setOn(true)
+        #expect(try await printed() == ["LuLu access: granted."])
         #expect(launcher.state.value.opened.isEmpty)
     }
 

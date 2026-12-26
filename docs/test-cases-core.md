@@ -350,5 +350,5 @@ Also run the fixtures in `Tests/Fixtures/`; they are the combined cases.
 | C14.46 | Homebrew copy under a custom prefix, on `PATH` or by `HOMEBREW_PREFIX`; a binary outside a keg | found, run by its `opt` link, version without the keg revision; not one |
 | C14.47 | `install` run by the installed app, with and without a Homebrew copy | refused, names the copy's command; goes on and says so |
 | C14.48 | `permission`, `notify` from a terminal (fake launcher): answer, failure reported by the app, silence, no installed app | the app is started with the same arguments and its answer printed; exit 1; exit 1 at the time limit; says `coral install`, nothing started; no reply folder left |
-| C14.49 | `permission` from a terminal, granted and not | only the answer; the settings page opened and what to click |
+| C14.49 | `permission` from a terminal, granted and not | one line, naming `coral listen on` while the switch is off; the settings page opened and the three clicks |
 | C14.50 | `status`, `doctor` with an installed app of another version; the same; none | one line naming `coral install`; nothing |

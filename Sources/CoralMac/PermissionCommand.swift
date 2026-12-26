@@ -19,9 +19,7 @@ public enum PermissionCommand {
     }
 
     static func line(granted: Bool) -> String {
-        granted
-            ? "permission for LuLu: granted - Coral may now make requests to LuLu"
-            : "permission for LuLu: not granted - Coral may not make requests to LuLu"
+        granted ? "LuLu access: granted." : "LuLu access: not granted yet."
     }
 
     /// Inside the app: ask, and say what holds now.
@@ -31,28 +29,39 @@ public enum PermissionCommand {
         return CommandOutput(lines: [line(granted: driver.isPermitted())])
     }
 
-    /// From a terminal: let the app ask, and unless it is granted open the settings page and
-    /// say what to click there.
+    /// From a terminal: let the app ask. Unless it is granted, open the settings page and say
+    /// what to click there; once it is, name the next command while the switch is off.
     public static func fromTerminal(
         relay: AppRelay, home: URL, perAppSupported: Bool
     ) async throws -> CommandOutput {
         guard perAppSupported else { throw CommandError(unsupportedText) }
-        var lines = try await relay.ask(["permission"], timeout: .seconds(30))
-        guard lines != [line(granted: true)] else { return CommandOutput(lines: lines) }
-        let place = "Privacy & Security > System & App Protection Override."
-        do {
-            try relay.launcher.open(settings)
-            lines.append("System Settings: \(place)")
-        } catch {
-            lines.append("Open System Settings > \(place)")
+        let answer = try await relay.ask(["permission"], timeout: .seconds(30))
+        if answer == [line(granted: true)] {
+            let next = switchIsOff(relay: relay, home: home) ? " Next: coral listen on" : ""
+            return CommandOutput(lines: [line(granted: true) + next])
         }
+        // The clicks are printed either way, so a page that does not open costs nothing.
+        try? relay.launcher.open(settings)
         var app = relay.app.path(percentEncoded: false)
         let homePath = home.path(percentEncoded: false)
         let prefix = homePath.hasSuffix("/") ? homePath : homePath + "/"
         if app.hasPrefix(prefix) { app = "~/" + app.dropFirst(prefix.count) }
         if app.hasSuffix("/") { app.removeLast() }
-        lines.append("Set Coral's access to LuLu to At Any Time.")
-        lines.append("If Coral is not listed, add \(app) with +.")
-        return CommandOutput(lines: lines)
+        return CommandOutput(
+            lines: answer + [
+                "In System Settings > Privacy & Security > System & App Protection Override:",
+                "  1. Turn on Coral. If it is not listed, click + and choose \(app).",
+                "  2. Click Choose Apps and select only LuLu.",
+                "  3. Choose At Any Time, then Done.",
+            ])
+    }
+
+    /// A ledger that is missing means off; one that cannot be read says nothing.
+    private static func switchIsOff(relay: AppRelay, home: URL) -> Bool {
+        let paths = CoralPaths(home: home, dataDirectory: InstalledApp(bundle: relay.app)?.dataDirectory)
+        guard FileManager.default.fileExists(atPath: paths.database.path(percentEncoded: false)) else {
+            return true
+        }
+        return (try? Ledger(paths.database).isOn()) == false
     }
 }
