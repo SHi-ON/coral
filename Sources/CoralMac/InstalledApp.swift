@@ -5,6 +5,7 @@ import Foundation
 public struct InstalledApp: Equatable, Sendable {
     public let app: URL
     public let dataDirectory: URL?
+    public let version: String?
 
     public var layout: InstallLayout {
         InstallLayout(app: app, dataDirectory: dataDirectory, makeLink: dataDirectory == nil)
@@ -19,6 +20,7 @@ public struct InstalledApp: Equatable, Sendable {
             info["CFBundleIdentifier"] as? String == CoralBundle.identifier
         else { return nil }
         app = bundle
+        version = info["CFBundleShortVersionString"] as? String
         let agents = bundle.appending(path: "Contents/Library/LaunchAgents")
         let names = (try? FileManager.default.contentsOfDirectory(atPath: agents.path)) ?? []
         let job = names.first { $0.hasSuffix(".plist") }.flatMap { Self.plist(agents.appending(path: $0)) }

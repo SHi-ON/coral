@@ -4,7 +4,7 @@ import Foundation
 
 /// `coral install`: default policy if none exists, the app bundle swapped by
 /// rename, the background job reregistered from the installed app, and the
-/// `coral` link. With `--app`, `--data-dir` and `--no-link` a version under
+/// `coral` link, which a Homebrew copy does not make. With `--app`, `--data-dir` and `--no-link` a version under
 /// test is installed without touching the one in use.
 struct InstallCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
@@ -25,7 +25,7 @@ struct InstallCommand: ParsableCommand {
 
     @Flag(
         name: .customLong("no-link"),
-        help: "Do not link ~/.local/bin/coral to the installed binary; only Coral.app is ever linked.")
+        help: "Leave ~/.local/bin/coral alone. Only Coral.app is ever linked, and never by a Homebrew copy.")
     var noLink = false
 
     @Option(
@@ -42,6 +42,12 @@ struct InstallCommand: ParsableCommand {
             app: url(app), dataDirectory: url(dataDir), running: .running(), home: home)
         if noLink {
             layout = InstallLayout(app: layout.app, dataDirectory: layout.dataDirectory, makeLink: false)
+        }
+        let running = InstalledApp.running()
+        if let note = try CoralInstaller.checkSource(
+            layout: layout, running: running, homebrew: .find())
+        {
+            print(note)
         }
         // Before the identity is chosen: a refusal there must not leave a broken-off update as it is.
         for line in try makeInstaller(layout, home: home, identity: .adHoc).finishInterruptedSwap() {

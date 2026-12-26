@@ -545,6 +545,12 @@ Of several certificates of one team the one that expires last is used, then the 
 
 A refusal, or a signature that cannot be read, removes the new bundle and leaves the old app, its job and its link as they were. An app that fails this check, an older differently signed one included, is never deleted by `install`: replacing it is the owner's move, after a backup.
 
+**Homebrew:** a binary in a keg (`<prefix>/Cellar/coral/<version>/bin/coral`, followed through every link, under any prefix) is a Homebrew copy. Installing from one makes no link, so `coral` on PATH is Homebrew's, and removes `~/.local/bin/coral` only if it is Coral's own link into the app being installed; anything else there stays, with a note. `--no-link` leaves it alone.
+
+**From the installed app:** when the program running `install` is the app being replaced, it would only copy the installed version again. With a Homebrew copy (on `PATH`, under `HOMEBREW_PREFIX` or under `/opt/homebrew`) `install` stops before changing anything and names the command to run; without one it goes on and says so.
+
+**Next steps:** install ends with at most four lines: `next:` and the `permission`, `notify on` and `listen on` commands, or `next: coral status` when the switch is on. The command is `coral` where that reaches this installation, else the installed binary's path.
+
 The switch keeps the state it had; a new installation is off. A saved stop survives; history and the press journal are not touched. With `--app` and `--data-dir` a version under test is installed without touching the one in use, and its job gets the same data folder. `--data-dir` moves Coral's data and log only: every installation of a user reads the same policy file.
 
 An installed app reads its own path, job and data folder from its bundle, so its commands need no option. A plain build means the final app. Commands that only read or correct records never create the data folder.

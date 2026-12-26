@@ -449,6 +449,124 @@ private struct Crash: Error {}
         #expect(found.dataDirectory?.path() == data.path())
     }
 
+    /// A Homebrew prefix with Coral in its keg and the `opt` and `bin` links.
+    private func homebrew(
+        in folder: TemporaryFolder, version: String, content: String
+    ) throws -> (keg: URL, opt: URL, prefix: URL) {
+        let manager = FileManager.default
+        let prefix = folder.url.appending(path: "custom prefix")
+        let keg = prefix.appending(path: "Cellar/coral/\(version)")
+        let binary = keg.appending(path: "bin/coral")
+        try manager.createDirectory(
+            at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try manager.moveItem(at: try source(in: folder, content: content), to: binary)
+        for name in ["opt", "bin"] {
+            try manager.createDirectory(at: prefix.appending(path: name), withIntermediateDirectories: true)
+        }
+        try manager.createSymbolicLink(
+            atPath: prefix.appending(path: "opt/coral").path(percentEncoded: false),
+            withDestinationPath: "../Cellar/coral/\(version)")
+        try manager.createSymbolicLink(
+            atPath: prefix.appending(path: "bin/coral").path(percentEncoded: false),
+            withDestinationPath: "../Cellar/coral/\(version)/bin/coral")
+        return (binary, prefix.appending(path: "opt/coral/bin/coral"), prefix)
+    }
+
+    private func linkExists(home: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(
+            atPath: home.appending(path: ".local/bin/coral").path())) != nil
+    }
+
+    @Test("C14.44: from a Homebrew keg no link is made, Coral's own goes and the next steps say coral")
+    func homebrewInstall() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        _ = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1")
+        ).install()
+        #expect(linkExists(home: home))
+        let brew = try homebrew(in: folder, version: "0.3.0", content: "v2")
+
+        let lines = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(), source: brew.opt
+        ).install()
+
+        #expect(!linkExists(home: home))
+        #expect(lines.contains { $0.hasPrefix("removed link at ") })
+        #expect(
+            lines.suffix(4) == [
+                "next:",
+                "  coral permission    # give Coral access to LuLu",
+                "  coral notify on     # allow its notifications",
+                "  coral listen on     # start answering alerts",
+            ])
+
+        try setSwitch(true, home: home, layout: layout)
+        let again = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(), source: brew.keg
+        ).install()
+        #expect(!linkExists(home: home))
+        #expect(again.last == "next: coral status")
+    }
+
+    @Test("C14.45: a Homebrew install leaves a file or link that is not Coral's own")
+    func homebrewKeepsForeign() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let link = home.appending(path: ".local/bin/coral")
+        try FileManager.default.createDirectory(
+            at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("mine".utf8).write(to: link)
+        let brew = try homebrew(in: folder, version: "0.3.0", content: "v1")
+
+        let lines = try makeInstaller(
+            home: home, layout: .final(home: home), driver: FakeServiceDriver(), source: brew.keg
+        ).install()
+
+        #expect(try String(contentsOf: link, encoding: .utf8) == "mine")
+        #expect(lines.contains { $0.hasPrefix("note: ") && $0.contains("stays") })
+    }
+
+    @Test("C14.46: a Homebrew copy is found on PATH or by prefix, through its links")
+    func findsHomebrew() throws {
+        let folder = try TemporaryFolder()
+        let brew = try homebrew(in: folder, version: "0.3.1_1", content: "v")
+        let prefix = brew.prefix.path(percentEncoded: false)
+
+        for environment in [["PATH": "/nowhere:\(prefix)/bin"], ["HOMEBREW_PREFIX": prefix]] {
+            let found = try #require(HomebrewCopy.find(environment: environment, prefixes: []))
+            #expect(found.version == "0.3.1")
+            #expect(found.executable.path().hasSuffix("/opt/coral/bin/coral"))
+        }
+        #expect(HomebrewCopy.find(environment: [:], prefixes: []) == nil)
+        #expect(HomebrewCopy(executable: try source(in: folder, content: "plain")) == nil)
+    }
+
+    @Test("C14.47: install run by the installed app points to the Homebrew copy instead of copying itself")
+    func installedAppPointsToHomebrew() throws {
+        let folder = try TemporaryFolder()
+        let home = folder.url
+        let layout = InstallLayout.final(home: home)
+        _ = try makeInstaller(
+            home: home, layout: layout, driver: FakeServiceDriver(),
+            source: try source(in: folder, content: "v1")
+        ).install()
+        let installed = try #require(InstalledApp(bundle: layout.app))
+        let brew = try homebrew(in: folder, version: "9.0.0", content: "v2")
+        let copy = try #require(HomebrewCopy(executable: brew.keg))
+
+        let error = #expect(throws: InstallError.self) {
+            try CoralInstaller.checkSource(layout: layout, running: installed, homebrew: copy)
+        }
+        #expect(error?.description.contains("Homebrew has 9.0.0") == true)
+        #expect(error?.description.contains("/opt/coral/bin/coral' install") == true)
+        let note = try CoralInstaller.checkSource(layout: layout, running: installed, homebrew: nil)
+        #expect(note?.contains("installed again") == true)
+        #expect(try CoralInstaller.checkSource(layout: layout, running: nil, homebrew: copy) == nil)
+    }
+
     @Test("C14.29: a second installation under another name touches neither the first job nor its data")
     func secondInstallationLeavesFirstAlone() throws {
         let folder = try TemporaryFolder()

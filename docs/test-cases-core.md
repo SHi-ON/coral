@@ -345,3 +345,7 @@ Also run the fixtures in `Tests/Fixtures/`; they are the combined cases.
 | C14.41 | repository documents | the README, example policy and other files of `spec-core.md` §10 exist and cover what it lists; the example policy loads |
 | C14.42 | `status` run from a terminal that has its own accessibility permission | permission, lock and judge state still come from the listener's status file |
 | C14.43 | diagnostic log passes 5 MB | one old file kept |
+| C14.44 | install from a Homebrew keg, through the `opt` link or the keg, over Coral's own link; switch off, then on | no link, Coral's own removed; next steps say `coral` |
+| C14.45 | install from a keg with a foreign file at `~/.local/bin/coral` | it stays, with a note |
+| C14.46 | Homebrew copy under a custom prefix, on `PATH` or by `HOMEBREW_PREFIX`; a binary outside a keg | found, run by its `opt` link, version without the keg revision; not one |
+| C14.47 | `install` run by the installed app, with and without a Homebrew copy | refused, names the copy's command; goes on and says so |

@@ -60,12 +60,33 @@ public struct CoralInstaller: Sendable {
 
     private var link: URL { home.appending(path: ".local/bin/coral") }
 
+    /// Installing from the installed app copies the version that is already there. With a
+    /// Homebrew copy on this Mac that is refused and points there; without one it is said.
+    public static func checkSource(
+        layout: InstallLayout, running: InstalledApp?, homebrew: HomebrewCopy?
+    ) throws -> String? {
+        guard let running,
+            running.app.resolvingSymlinksInPath().path == layout.app.resolvingSymlinksInPath().path
+        else { return nil }
+        let version = running.version ?? "unknown"
+        guard let homebrew else {
+            return "note: this is the installed app, so version \(version) is installed again; "
+                + "to update, run install from the new coral"
+        }
+        throw InstallError(
+            "this coral is the installed app (\(version)), which cannot update itself; Homebrew has "
+                + "\(homebrew.version): run \(shellWord(homebrew.executable)) install")
+    }
+
     /// Installs or updates this layout. Returns one line per fact, for the
-    /// command to print.
+    /// command to print, and then the next steps.
     public func install() throws -> [String] {
         var lines = try finishInterruptedSwap()
+        // From a Homebrew keg, `coral` on PATH is Homebrew's, so no link is made.
+        let fromHomebrew = HomebrewCopy(executable: sourceExecutable) != nil
+        let linking = layout.makeLink && !fromHomebrew
         // Refused before anything else changes.
-        if layout.makeLink { try checkLinkPlace() }
+        if linking { try checkLinkPlace() }
         lines += try writeDefaultPolicyIfMissing()
 
         let ledgerExisted = FileManager.default.fileExists(
@@ -114,13 +135,45 @@ public struct CoralInstaller: Sendable {
         }
         do {
             lines.append(registrationLine(try service.register(replacingStale: stale)))
-            if layout.makeLink { lines += try makeLink() }
+            if linking { lines += try makeLink() }
+            if layout.makeLink && fromHomebrew { lines += try removeOwnLink() }
         } catch {
             throw failure(["the new app is in place, but: \(error)"], after: lines, switchLine)
         }
 
         lines.append(switchLine)
-        return lines
+        // A bare `coral` reaches this installation only from Homebrew or through the link.
+        let command = layout.isFinal && (fromHomebrew || linking) ? "coral" : Self.shellWord(binary)
+        return lines + Self.nextSteps(command: command, isOn: wasOn)
+    }
+
+    static func nextSteps(command: String, isOn: Bool) -> [String] {
+        if isOn { return ["next: \(command) status"] }
+        return [
+            "next:",
+            "  \(command) permission    # give Coral access to LuLu",
+            "  \(command) notify on     # allow its notifications",
+            "  \(command) listen on     # start answering alerts",
+        ]
+    }
+
+    private static func shellWord(_ file: URL) -> String {
+        let path = file.path(percentEncoded: false)
+        guard path.contains(where: { !($0.isLetter || $0.isNumber || "/._-".contains($0)) }) else {
+            return path
+        }
+        return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Removes the link only if it is Coral's own into this app; anything else there stays.
+    private func removeOwnLink() throws -> [String] {
+        let path = link.path(percentEncoded: false)
+        if linkPointsToBinary() {
+            try remove(link, "link")
+            return ["removed link at \(path): coral is now Homebrew's"]
+        }
+        guard (try? FileManager.default.attributesOfItem(atPath: path)) != nil else { return [] }
+        return ["note: \(path) stays; where it comes first on PATH, coral runs it"]
     }
 
     /// Recovers a swap an earlier run broke off and registers the job of the app that is there
