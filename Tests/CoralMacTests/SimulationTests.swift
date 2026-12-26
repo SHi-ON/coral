@@ -9,9 +9,10 @@ import Testing
 /// AlertBook, Press, Decide, journal and ledger seams. The book is driven event by event exactly
 /// as the listener drives it (same pollExternal, same effect execution), but synchronously: a
 /// verify, judge or lookup answer is computed when the book asks and delivered a seeded number
-/// of ticks later, and a press order is executed by the real Press actor after a seeded delay.
-/// Book time only moves in half-second ticks; the fake clock Press confirms against is advanced
-/// separately while a press runs, so a seed gives the same run on any machine. The journal and
+/// of ticks later, and a press order is executed by the real Press after a seeded delay.
+/// Book time only moves in half-second ticks. The fake clock also moves by exactly what Press
+/// sleeps while it confirms, and by nothing that depends on how tasks are scheduled, so a seed
+/// gives the same run on any machine. The journal and
 /// the ledger are the real files in a temporary folder, and a listener restart is a new book and
 /// a new Press recovering from those files, as Listener.start does.
 ///
@@ -170,7 +171,10 @@ private final class SimVerifier: ProgramVerifier, @unchecked Sendable {
                 state.procs[request.pid] = proc
                 return .unverified("sim check failed", process: proc.identity)
             }
-            if !proc.startUnreadable, Self.abstime(proc.identity) > request.windowFirstSeen {
+            // Zero asks for no first-seen check, as the real verifier reads it.
+            if request.windowFirstSeen > 0, !proc.startUnreadable,
+                Self.abstime(proc.identity) > request.windowFirstSeen
+            {
                 return .startedAfterAlert(proc.identity)
             }
             if proc.program.path != request.path {
@@ -706,6 +710,33 @@ private struct SimPressVerifier: ProgramVerifier {
     func hasExited(pid: Int32) -> Bool { inner.hasExited(pid: pid) }
 }
 
+/// A listener killed while its press confirms: the next confirmation wait after the button landed
+/// ends the press, and its report never reaches the book.
+private final class SimKill: Sendable {
+    /// Presses performed before the one that is to be killed; nil while none is.
+    let armedAfter = Locked<Int?>(nil)
+    let fired = Locked(false)
+}
+
+/// The clock as Press waits on it: a sleep moves the fake clock to its deadline and returns. No
+/// other task has to run for a confirmation to go on, so scheduling cannot change what time it is.
+private struct SimPressClock: MonotonicClock {
+    let inner: FakeClock
+    let driver: SimDriver
+    let kill: SimKill
+
+    var now: Instant { inner.now }
+    var uptimeTicks: UInt64 { inner.uptimeTicks }
+
+    func sleep(until deadline: Instant) async throws {
+        if let before = kill.armedAfter.value, driver.state.value.performed.count > before {
+            kill.fired.update { $0 = true }
+            throw CancellationError()
+        }
+        inner.advance(by: inner.now.duration(to: deadline))
+    }
+}
+
 private enum SimKind {
     case policyAllow, policyBlock, judgeAllow, judgeBlock, judgeLeave, bareIP, noEndpoint, ended
     case identity, oldRule
@@ -753,6 +784,7 @@ private final class SimRun: @unchecked Sendable {
     var orderOut: PressOrder?
     var turnedAway = 0
     let blind = BlindGuard()
+    private let kill = SimKill()
     /// Who really held the process id when this book first verified the alert.
     var identityAtVerify: [AlertID: ProcessIdentity] = [:]
     let driver: SimDriver
@@ -1028,7 +1060,8 @@ private final class SimRun: @unchecked Sendable {
             verifier: verifier,
             rules: SimPressRules(inner: rules, clock: clock, mistake: mistake), ledger: ledger,
             journal: SimPressJournal(inner: journalFile, blind: blind),
-            session: SimPressSession(inner: session, blind: blind), clock: clock, wall: clock.wall,
+            session: SimPressSession(inner: session, blind: blind),
+            clock: SimPressClock(inner: clock, driver: driver, kill: kill), wall: clock.wall,
             policyData: { [weak self] in self?.policyBox.value.1 },
             policyHome: "/Users/ada",
             lockFile: folder.url.appending(path: "press.lock"),
@@ -1051,7 +1084,8 @@ private final class SimRun: @unchecked Sendable {
             try ledger.setOn(true)
             let other = Press(
                 windows: driver, verifier: checks, rules: rules, ledger: ledger,
-                journal: JournalFile(paths: paths), session: session, clock: clock, wall: clock.wall,
+                journal: JournalFile(paths: paths), session: session,
+                clock: SimPressClock(inner: clock, driver: driver, kill: kill), wall: clock.wall,
                 policyData: { [weak self] in self?.policyBox.value.1 }, policyHome: "/Users/ada",
                 lockFile: folder.url.appending(path: lock), pid: 4343)
             if await other.press(order).result == .notPressed(.busy) {
@@ -1593,37 +1627,16 @@ private final class SimRun: @unchecked Sendable {
             mode == .errorNoRule || mode == .closeStay || mode == .landedNoRule
         let killArmed = killEligible && killsDone < 2 && tickIndex <= 240 && rng.chance(35)
         let performedBefore = driver.state.value.performed.count
-        let box = Locked<PressReport?>(nil)
         orderOut = order
-        let pressNow: Press = press
-        let task: Task<PressReport, Never> = Task {
-            let report = await pressNow.press(order)
-            box.update { $0 = report }
-            return report
-        }
-        var killed = false
-        while box.value == nil {
-            if killArmed, driver.state.value.performed.count > performedBefore {
-                task.cancel()
-                killed = true
-                break
-            }
-            // Advance the confirmation clock only once the press has landed: before that,
-            // moving fake time would stretch the wall-clock gap between the journal intent
-            // and the saved rule that the expiry tolerance is measured against. Before the
-            // press lands there is no bound on the wait: Press reaches it by synchronous
-            // work and file IO only, and abandoning the task would let it press untracked.
-            if driver.state.value.performed.count > performedBefore {
-                clock.advance(by: .milliseconds(250))
-            }
-            await Task.yield()
-        }
-        if killed {
+        kill.armedAfter.update { $0 = killArmed ? performedBefore : nil }
+        kill.fired.update { $0 = false }
+        let report = await press.press(order)
+        kill.armedAfter.update { $0 = nil }
+        if kill.fired.value {
             killsDone += 1
             var operation: String?
             do { operation = try journalFile.load().intent?.operation } catch { operation = nil }
             if let operation { killedOps.insert(operation) }
-            _ = await task.value
             driver.state.update { $0.pressActive = false }
             if armLock {
                 verifier.state.update { $0.flipSessionAfterVerify = false }
@@ -1643,12 +1656,6 @@ private final class SimRun: @unchecked Sendable {
                 lockFlipDone = true
                 lockFlipUntilTick = tickIndex + 15
             }
-        }
-        let report: PressReport
-        if let boxed = box.value {
-            report = boxed
-        } else {
-            report = await task.value
         }
         if case .notPressed(.ownerRule) = report.result, ownerOppositeCovers(order.snapshot) {
             ownerRefusals.insert(report.ticket.alert)
