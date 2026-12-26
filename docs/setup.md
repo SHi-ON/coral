@@ -39,10 +39,10 @@ The full name `aureuma/coral/coral` tells Homebrew to trust this one formula fro
 source. It does not install, authorize or start the app that answers alerts.
 
 `coral install`, run as the logged-in user, writes the starter policy if you have none (it never
-overwrites a policy), builds and signs `~/Applications/Coral.app` and registers the background
-listener (`com.shi-on.coral.listener`). If macOS asks you to approve the background job, approve
-it in System Settings > General > Login Items. A new installation is switched off and has no
-permission.
+overwrites a policy), puts `~/Applications/Coral.app` together, signs it with your certificate and
+registers the background listener (`com.shi-on.coral.listener`). If macOS asks you to approve the
+background job, approve it in System Settings > General > Login Items. A new installation is
+switched off and has no permission. The install ends by naming the next commands.
 
 ## The judge
 
@@ -87,8 +87,9 @@ have a policy from another Mac, run `coral policy use <file>`.
 coral permission
 ```
 
-This starts the installed app, so that macOS asks for Coral and not for your terminal, and opens
-System Settings > Privacy & Security > System & App Protection Override. There:
+This starts the installed app, so that macOS asks for Coral and not for your terminal. Unless the
+permission is already granted, it also opens System Settings > Privacy & Security > System & App
+Protection Override. There:
 
 1. Select Coral. If it is not listed, add `~/Applications/Coral.app` with +.
 2. Choose LuLu as the app it may make requests to.
@@ -115,7 +116,8 @@ coral doctor
 
 `doctor` checks LuLu (including that passive mode is off, because LuLu shows no alerts in it), the
 policy, the background job, the app signature, the permission, notifications, and one live judge
-call, which sends a test question to your model provider. Fix every `problem:` line, then:
+call, which sends a test question to your model provider. It also reports an installed app whose
+version differs from the command's. Fix every `problem:` line, then:
 
 ```sh
 coral listen on
@@ -218,9 +220,10 @@ presses buttons only on 27.3 or later, because the per-app permission it needs e
 To update, run `git pull`, build and install again.
 
 The Homebrew copy's `coral install` makes no such link, and removes one that points into
-Coral.app, so that `coral` is the Homebrew command. Only `Coral.app` ever gets the link. An older
-Coral program found at that path is moved aside to `coral.older`; any other program is left alone
-and `install` stops.
+Coral.app, so that `coral` is the Homebrew command; anything else at that path stays, and
+`install` says so. An install from source moves an older Coral program found there aside to
+`coral.older`, and stops at any other program, which it leaves alone. Only `Coral.app` ever gets
+the link.
 
 `install` also accepts `--signing-identity <fingerprint>`, and `--app <path>`, `--data-dir <path>`
 and `--no-link` to install a version under test beside the one in use. `--data-dir` moves Coral's
@@ -231,6 +234,8 @@ records and log, not the policy: every installation reads the same one.
 - **Install lists several certificates.** You have certificates of more than one team. Choose one
   by its 40-character fingerprint: `coral install --signing-identity <fingerprint>`. Later
   installs keep the team of the installed app.
+- **Install says this `coral` is the installed app.** The app cannot update itself. Run the
+  command it names, the Homebrew `coral install`.
 - **Install warns that it signed the app ad hoc.** Stop the setup: such a build never presses
   anything. Fix the certificate and install again.
 - **The certificate expired.** Create a new one in the same team and install again.
